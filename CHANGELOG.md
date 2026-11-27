@@ -1,5 +1,22 @@
 # @spicyapi/mcp
 
+## Unreleased (2026-11-27)
+
+### Minor Changes
+
+- Add opt-in non-elicitation confirmation modes for billable tasks (`spicyapi_task_create` and
+  `spicyapi_task_retry`) in headless or non-interactive MCP clients that do not support form
+  elicitation:
+  - Set `SPICY_MCP_AUTO_APPROVE_MAX_USD` to auto-approve quoted task creation up to a local USD cap.
+  - Otherwise, non-elicitation clients fail closed and return the free quote alongside a
+    short-lived, HMAC-signed `confirmation_token` bound to the request so the caller can confirm
+    explicitly in a second call. Irreversible destructive tools (`spicyapi_task_purge` and
+    `spicyapi_asset_delete`) still require form elicitation.
+- Add 3D mesh file upload support in `spicyapi_upload_file` and asset uploads for `.glb`
+  (`model/gltf-binary`), `.fbx` (`model/x-fbx`), `.obj` (`model/obj`), and `.stl` (`model/stl`), up
+  to 90 MiB, for `mesh_url` inputs, and sync README and contract documentation with the updated
+  public API.
+
 ## 0.6.2
 
 ### Patch Changes
