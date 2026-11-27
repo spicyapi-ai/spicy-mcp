@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { createMcpHandler } from "@modelcontextprotocol/server";
+import { createMcpHandler, InMemoryTransport } from "@modelcontextprotocol/server";
 import { SpicyClient } from "@spicyapi/sdk";
 
 import {
   createSpicyMcpFactory,
+  createSpicyMcpServer,
   SPICYAPI_MCP_TOOLS,
   type SpicyMcpFactoryOptions,
 } from "../src/mcp/server.js";
@@ -1413,5 +1414,668 @@ void test("catalog and task creation say where realtime, embedding and speech mo
     }
   } finally {
     await connection.close();
+  }
+});
+
+async function connectNoElicitation(
+  options: SpicyMcpFactoryOptions,
+  mode: "modern" | "legacy" | "url-only" = "modern",
+): Promise<ConnectedMcp> {
+  if (mode === "legacy") {
+    const server = createSpicyMcpServer(options);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client(
+      { name: "spicy-devkit-legacy-no-elicitation", version: "1.0.0" },
+      { versionNegotiation: { mode: "legacy" } },
+    );
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return {
+      client,
+      close: async () => {
+        await client.close();
+        await server.close();
+      },
+    };
+  }
+  const handler = createMcpHandler(createSpicyMcpFactory(options), {
+    legacy: "stateless",
+    responseMode: "auto",
+  });
+  const client = new Client(
+    { name: "spicy-devkit-no-elicitation", version: "1.0.0" },
+    {
+      ...(mode === "url-only" ? { capabilities: { elicitation: { url: {} } } } : {}),
+      versionNegotiation: { mode: { pin: "2026-07-28" } },
+    },
+  );
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL("http://spicy-mcp.test/mcp"), {
+      fetch: (url, init) => handler.fetch(new Request(url, init)),
+    }),
+  );
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await handler.close();
+    },
+  };
+}
+
+function quoteAndCreateFetch(options: {
+  estimatedCost?: string;
+  maxCharge?: string;
+  quoteId?: string;
+  onQuote?: () => void;
+  onCreate?: (body: Record<string, unknown>, idempotencyKey: string | null) => void;
+  onRetry?: (body: Record<string, unknown>, idempotencyKey: string | null) => void;
+}): typeof fetch {
+  return (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const rawBody = typeof init?.body === "string" ? init.body : "{}";
+    const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+    const idempotencyKey = new Headers(init?.headers).get("idempotency-key");
+    if (url.endsWith("/jobs/quote")) {
+      options.onQuote?.();
+      return Promise.resolve(
+        Response.json({
+          code: 200,
+          msg: "success",
+          request_id: "req_quote",
+          data: {
+            quoteId: options.quoteId ?? "quote_non_elicit",
+            model: "provider/model",
+            estimatedCost: options.estimatedCost ?? "0.20",
+            maxCharge: options.maxCharge ?? "0.25",
+            currency: "USD",
+            quantity: "1",
+            unit: "per_request",
+            expiresAt: "2026-12-01T12:05:00Z",
+          },
+        }),
+      );
+    }
+    if (url.endsWith("/jobs/createTask")) {
+      options.onCreate?.(parsedBody, idempotencyKey);
+      return Promise.resolve(
+        Response.json({
+          code: 200,
+          msg: "success",
+          request_id: "req_create",
+          data: {
+            taskId: "job_non_elicit",
+            state: "queued",
+            estimatedCost: options.estimatedCost ?? "0.20",
+          },
+        }),
+      );
+    }
+    if (url.endsWith("/jobs/retry")) {
+      options.onRetry?.(parsedBody, idempotencyKey);
+      return Promise.resolve(
+        Response.json({
+          code: 200,
+          msg: "success",
+          request_id: "req_retry",
+          data: {
+            taskId: "job_retried_non_elicit",
+            sourceTaskId: typeof parsedBody.taskId === "string" ? parsedBody.taskId : "job_failed",
+            state: "queued",
+            estimatedCost: "0.30",
+          },
+        }),
+      );
+    }
+    return Promise.reject(new Error(`unexpected URL: ${url}`));
+  };
+}
+
+function parseErrorJson(result: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
+  const first = result.content[0];
+  assert.ok(first?.type === "text", "expected text error content");
+  return JSON.parse(first.text) as Record<string, unknown>;
+}
+
+void test("without elicitation and without opt-in cap, task_create stays fail-closed and returns actionable quote and confirmation_token on both modern and legacy clients", async () => {
+  for (const mode of ["modern", "legacy", "url-only"] as const) {
+    let quoteCalls = 0;
+    let createCalls = 0;
+    const connection = await connectNoElicitation(
+      {
+        client: apiClient(
+          quoteAndCreateFetch({
+            estimatedCost: "0.20",
+            maxCharge: "0.25",
+            onQuote: () => {
+              quoteCalls += 1;
+            },
+            onCreate: () => {
+              createCalls += 1;
+            },
+          }),
+        ),
+        stateSecret: "0123456789abcdef0123456789abcdef",
+      },
+      mode,
+    );
+    try {
+      const tools = await connection.client.listTools();
+      const quoteTool = tools.tools.find((item) => item.name === "spicyapi_task_quote");
+      const quoteProps = Object.keys(
+        (quoteTool?.inputSchema as { properties?: Record<string, unknown> }).properties ?? {},
+      );
+      assert.equal(
+        quoteProps.includes("confirmation_token"),
+        false,
+        "task_quote must not expose confirmation_token",
+      );
+
+      const result = await connection.client.callTool({
+        name: "spicyapi_task_create",
+        arguments: { model: "provider/model", input: { prompt: "sunset" } },
+      });
+      assert.equal(result.isError, true, `${mode}: must stay fail-closed by default`);
+      assert.equal(quoteCalls, 1, `${mode}: must take exactly one free quote`);
+      assert.equal(createCalls, 0, `${mode}: must create no task without approval`);
+
+      const payload = parseErrorJson(result);
+      assert.equal(payload.code, "confirmation_required");
+      assert.equal(typeof payload.confirmation_token, "string");
+      assert.ok((payload.confirmation_token as string).startsWith("v1."));
+      assert.equal(typeof payload.idempotencyKey, "string");
+      assert.deepEqual(payload.quote, {
+        quoteId: "quote_non_elicit",
+        model: "provider/model",
+        estimatedCost: "0.20",
+        maxCharge: "0.25",
+        currency: "USD",
+        quantity: "1",
+        unit: "per_request",
+        expiresAt: "2026-12-01T12:05:00Z",
+      });
+      const guidance = JSON.stringify(payload.nextSteps);
+      assert.match(guidance, /confirmation_token/);
+      assert.match(guidance, /SPICY_MCP_AUTO_APPROVE_MAX_USD/);
+    } finally {
+      await connection.close();
+    }
+  }
+});
+
+void test("SPICY_MCP_AUTO_APPROVE_MAX_USD auto-approves quoted task_create within cap and rejects over cap with a fallback confirmation_token", async () => {
+  const previous = process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD;
+  try {
+    process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD = "0.20";
+    let quoteCalls = 0;
+    let createCalls = 0;
+    let capturedBody: Record<string, unknown> = {};
+    let capturedKey: string | null = null;
+    const withinCap = await connectNoElicitation(
+      {
+        client: apiClient(
+          quoteAndCreateFetch({
+            estimatedCost: "0.20",
+            maxCharge: "0.25",
+            onQuote: () => {
+              quoteCalls += 1;
+            },
+            onCreate: (body, key) => {
+              createCalls += 1;
+              capturedBody = body;
+              capturedKey = key;
+            },
+          }),
+        ),
+        stateSecret: "0123456789abcdef0123456789abcdef",
+      },
+      "legacy",
+    );
+    try {
+      const result = await withinCap.client.callTool({
+        name: "spicyapi_task_create",
+        arguments: { model: "provider/model", input: { prompt: "within boundary" } },
+      });
+      assert.equal(result.isError, undefined);
+      assert.equal(quoteCalls, 1);
+      assert.equal(createCalls, 1);
+      assert.equal(capturedBody.quoteId, "quote_non_elicit");
+      assert.equal(capturedBody.expectedCost, "0.20");
+      assert.match(capturedKey ?? "", /^[0-9a-f-]{36}$/);
+      const structured = result.structuredContent as {
+        result?: {
+          taskId?: string;
+          idempotencyKey?: string;
+          approval?: {
+            method?: string;
+            maxUsd?: string;
+            quotedEstimatedCost?: string;
+            quotedMaxCharge?: string;
+            quoteId?: string;
+          };
+        };
+      };
+      assert.equal(structured.result?.taskId, "job_non_elicit");
+      assert.equal(structured.result?.idempotencyKey, capturedKey);
+      assert.deepEqual(structured.result?.approval, {
+        method: "auto_approve_max_usd",
+        maxUsd: "0.20",
+        quotedEstimatedCost: "0.20",
+        quotedMaxCharge: "0.25",
+        quoteId: "quote_non_elicit",
+      });
+    } finally {
+      await withinCap.close();
+    }
+
+    // Over cap: refused with clear quote, cap, and a confirmation_token override path.
+    process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD = "0.50";
+    let overQuoteCalls = 0;
+    let overCreateCalls = 0;
+    const overCap = await connectNoElicitation({
+      client: apiClient(
+        quoteAndCreateFetch({
+          estimatedCost: "0.51",
+          maxCharge: "0.60",
+          onQuote: () => {
+            overQuoteCalls += 1;
+          },
+          onCreate: () => {
+            overCreateCalls += 1;
+          },
+        }),
+      ),
+      stateSecret: "0123456789abcdef0123456789abcdef",
+    });
+    try {
+      const refused = await overCap.client.callTool({
+        name: "spicyapi_task_create",
+        arguments: { model: "provider/model", input: { prompt: "expensive" } },
+      });
+      assert.equal(refused.isError, true);
+      assert.equal(overQuoteCalls, 1);
+      assert.equal(overCreateCalls, 0);
+      const payload = parseErrorJson(refused);
+      assert.equal(payload.code, "auto_approve_limit_exceeded");
+      assert.equal(payload.autoApproveMaxUsd, "0.50");
+      assert.match(String(payload.error), /USD 0\.51 exceeds SPICY_MCP_AUTO_APPROVE_MAX_USD/);
+      assert.equal(typeof payload.confirmation_token, "string");
+
+      // Explicit second step with the returned token approves the over-cap request without re-quoting.
+      const overridden = await overCap.client.callTool({
+        name: "spicyapi_task_create",
+        arguments: {
+          model: "provider/model",
+          input: { prompt: "expensive" },
+          confirmation_token: payload.confirmation_token,
+        },
+      });
+      assert.equal(overridden.isError, undefined);
+      assert.equal(overQuoteCalls, 1);
+      assert.equal(overCreateCalls, 1);
+      const structured = overridden.structuredContent as {
+        result?: { approval?: { method?: string } };
+      };
+      assert.equal(structured.result?.approval?.method, "confirmation_token");
+    } finally {
+      await overCap.close();
+    }
+  } finally {
+    if (previous === undefined) delete process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD;
+    else process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD = previous;
+  }
+});
+
+void test("invalid SPICY_MCP_AUTO_APPROVE_MAX_USD values fail closed without quoting or creating tasks", async () => {
+  const previous = process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD;
+  try {
+    for (const invalidValue of [
+      "0",
+      "0.00",
+      "-1",
+      "-0.50",
+      "abc",
+      "NaN",
+      "Infinity",
+      "$1.00",
+      "1e2",
+      "1000.01",
+      "0.1234567891",
+    ]) {
+      process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD = invalidValue;
+      let apiCalls = 0;
+      const connection = await connectNoElicitation({
+        client: apiClient(() => {
+          apiCalls += 1;
+          return Promise.reject(new Error("API must not be called for invalid config"));
+        }),
+        stateSecret: "0123456789abcdef0123456789abcdef",
+      });
+      try {
+        const result = await connection.client.callTool({
+          name: "spicyapi_task_create",
+          arguments: { model: "provider/model", input: { prompt: "test" } },
+        });
+        assert.equal(result.isError, true, `must fail closed for ${invalidValue}`);
+        assert.equal(apiCalls, 0, `must not call SpicyAPI for ${invalidValue}`);
+        const payload = parseErrorJson(result);
+        assert.equal(payload.code, "invalid_auto_approve_max_usd");
+        assert.match(String(payload.error), /SPICY_MCP_AUTO_APPROVE_MAX_USD is invalid/);
+      } finally {
+        await connection.close();
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD;
+    else process.env.SPICY_MCP_AUTO_APPROVE_MAX_USD = previous;
+  }
+});
+
+void test("two-step confirmation_token completes task_create and task_retry, and rejects tampering, mismatch, cross-action replay, and expiry", async () => {
+  let quoteCalls = 0;
+  let createCalls = 0;
+  let retryCalls = 0;
+  let lastCreateKey: string | null = null;
+  let lastCreateBody: Record<string, unknown> = {};
+  let lastRetryKey: string | null = null;
+
+  const connection = await connectNoElicitation({
+    client: apiClient(
+      quoteAndCreateFetch({
+        estimatedCost: "0.35",
+        maxCharge: "0.40",
+        quoteId: "quote_two_step",
+        onQuote: () => {
+          quoteCalls += 1;
+        },
+        onCreate: (body, key) => {
+          createCalls += 1;
+          lastCreateBody = body;
+          lastCreateKey = key;
+        },
+        onRetry: (_body, key) => {
+          retryCalls += 1;
+          lastRetryKey = key;
+        },
+      }),
+    ),
+    stateSecret: "0123456789abcdef0123456789abcdef",
+  });
+
+  try {
+    // 1. Step 1 of task_create: returns quote + confirmation_token.
+    const step1 = await connection.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: { model: "provider/model", input: { prompt: "two step" } },
+    });
+    assert.equal(step1.isError, true);
+    assert.equal(quoteCalls, 1);
+    assert.equal(createCalls, 0);
+    const step1Payload = parseErrorJson(step1);
+    const token = String(step1Payload.confirmation_token);
+    const mintedKey = String(step1Payload.idempotencyKey);
+
+    // 2. Tampered MAC must be rejected with zero create calls.
+    const lastChar = token.at(-1) === "a" ? "b" : "a";
+    const tampered = `${token.slice(0, -1)}${lastChar}`;
+    const tamperedResult = await connection.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: {
+        model: "provider/model",
+        input: { prompt: "two step" },
+        confirmation_token: tampered,
+      },
+    });
+    assert.equal(tamperedResult.isError, true);
+    assert.equal(createCalls, 0);
+    assert.match(
+      tamperedResult.content[0]?.type === "text" ? tamperedResult.content[0].text : "",
+      /invalid confirmation_token/,
+    );
+
+    // 3. Malformed token must be rejected.
+    const malformedResult = await connection.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: {
+        model: "provider/model",
+        input: { prompt: "two step" },
+        confirmation_token: "not-a-valid-token",
+      },
+    });
+    assert.equal(malformedResult.isError, true);
+    assert.equal(createCalls, 0);
+
+    // 4. Changed input or mismatched idempotencyKey must be rejected.
+    for (const mutatedArgs of [
+      { model: "provider/model", input: { prompt: "mutated" }, confirmation_token: token },
+      { model: "provider/other", input: { prompt: "two step" }, confirmation_token: token },
+      {
+        model: "provider/model",
+        input: { prompt: "two step" },
+        retentionSeconds: 60,
+        confirmation_token: token,
+      },
+      {
+        model: "provider/model",
+        input: { prompt: "two step" },
+        idempotencyKey: "different-key",
+        confirmation_token: token,
+      },
+    ]) {
+      const mismatch = await connection.client.callTool({
+        name: "spicyapi_task_create",
+        arguments: mutatedArgs,
+      });
+      assert.equal(mismatch.isError, true);
+      assert.equal(createCalls, 0);
+      assert.match(
+        mismatch.content[0]?.type === "text" ? mismatch.content[0].text : "",
+        /does not match/,
+      );
+    }
+
+    // 5. Cross-action replay (create token passed to retry) must be rejected.
+    const crossAction = await connection.client.callTool({
+      name: "spicyapi_task_retry",
+      arguments: { taskId: "job_failed", confirmation_token: token },
+    });
+    assert.equal(crossAction.isError, true);
+    assert.equal(retryCalls, 0);
+
+    // 6. Step 2 of task_create with matching args (and optional matching idempotencyKey) succeeds.
+    const step2 = await connection.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: {
+        model: "provider/model",
+        input: { prompt: "two step" },
+        idempotencyKey: mintedKey,
+        confirmation_token: token,
+      },
+    });
+    assert.equal(step2.isError, undefined);
+    assert.equal(quoteCalls, 1, "step 2 must reuse the signed quote without re-quoting");
+    assert.equal(createCalls, 1);
+    assert.equal(lastCreateKey, mintedKey);
+    assert.equal(lastCreateBody.quoteId, "quote_two_step");
+    assert.equal(lastCreateBody.expectedCost, "0.35");
+    const createStructured = step2.structuredContent as {
+      result?: {
+        taskId?: string;
+        idempotencyKey?: string;
+        approval?: {
+          method?: string;
+          quoteId?: string;
+          quotedEstimatedCost?: string;
+          quotedMaxCharge?: string;
+        };
+      };
+    };
+    assert.equal(createStructured.result?.taskId, "job_non_elicit");
+    assert.equal(createStructured.result?.idempotencyKey, mintedKey);
+    assert.deepEqual(createStructured.result?.approval, {
+      method: "confirmation_token",
+      quoteId: "quote_two_step",
+      quotedEstimatedCost: "0.35",
+      quotedMaxCharge: "0.40",
+    });
+
+    // 7. task_retry two-step flow: never sends API request on step 1, executes on step 2.
+    const retryStep1 = await connection.client.callTool({
+      name: "spicyapi_task_retry",
+      arguments: { taskId: "job_failed" },
+    });
+    assert.equal(retryStep1.isError, true);
+    assert.equal(retryCalls, 0);
+    const retryPayload = parseErrorJson(retryStep1);
+    assert.equal(retryPayload.code, "confirmation_required");
+    assert.equal(retryPayload.taskId, "job_failed");
+    const retryToken = String(retryPayload.confirmation_token);
+    const retryKey = String(retryPayload.idempotencyKey);
+
+    const retryStep2 = await connection.client.callTool({
+      name: "spicyapi_task_retry",
+      arguments: { taskId: "job_failed", confirmation_token: retryToken },
+    });
+    assert.equal(retryStep2.isError, undefined);
+    assert.equal(retryCalls, 1);
+    assert.equal(lastRetryKey, retryKey);
+    const retryStructured = retryStep2.structuredContent as {
+      result?: {
+        taskId?: string;
+        sourceTaskId?: string;
+        idempotencyKey?: string;
+        approval?: { method?: string };
+      };
+    };
+    assert.equal(retryStructured.result?.taskId, "job_retried_non_elicit");
+    assert.equal(retryStructured.result?.sourceTaskId, "job_failed");
+    assert.equal(retryStructured.result?.idempotencyKey, retryKey);
+    assert.deepEqual(retryStructured.result?.approval, { method: "confirmation_token" });
+  } finally {
+    await connection.close();
+  }
+
+  // 8. Expired confirmation_token must be rejected with zero create calls.
+  let expiredCreateCalls = 0;
+  const expiring = await connectNoElicitation({
+    client: apiClient(
+      quoteAndCreateFetch({
+        onCreate: () => {
+          expiredCreateCalls += 1;
+        },
+      }),
+    ),
+    stateSecret: "0123456789abcdef0123456789abcdef",
+    stateTtlSeconds: -1,
+  });
+  try {
+    const first = await expiring.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: { model: "provider/model", input: { prompt: "expiring" } },
+    });
+    assert.equal(first.isError, true);
+    const expiredToken = String(parseErrorJson(first).confirmation_token);
+    const second = await expiring.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: {
+        model: "provider/model",
+        input: { prompt: "expiring" },
+        confirmation_token: expiredToken,
+      },
+    });
+    assert.equal(second.isError, true);
+    assert.equal(expiredCreateCalls, 0);
+    assert.match(
+      second.content[0]?.type === "text" ? second.content[0].text : "",
+      /confirmation_token has expired/,
+    );
+  } finally {
+    await expiring.close();
+  }
+});
+
+void test("auto-approve cap never bypasses elicitation on elicitation-capable clients, never auto-approves retries, and never bypasses destructive tools", async () => {
+  // 1. Elicitation-capable client still prompts and respects decline even with SPICY_MCP_AUTO_APPROVE_MAX_USD set.
+  let createCalls = 0;
+  const messages: string[] = [];
+  const elicitationClient = await connectMcp(
+    {
+      client: apiClient(
+        quoteAndCreateFetch({
+          estimatedCost: "0.05",
+          maxCharge: "0.05",
+          onCreate: () => {
+            createCalls += 1;
+          },
+        }),
+      ),
+      stateSecret: "0123456789abcdef0123456789abcdef",
+      autoApproveMaxUsd: "5.00",
+    },
+    "decline",
+    messages,
+  );
+  try {
+    const declined = await elicitationClient.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: { model: "provider/model", input: { prompt: "must still elicit" } },
+    });
+    assert.equal(declined.isError, true);
+    assert.equal(createCalls, 0);
+    assert.equal(messages.length, 1);
+
+    // Passing confirmation_token on an elicitation-capable client is also rejected.
+    const tokenRejected = await elicitationClient.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: {
+        model: "provider/model",
+        input: { prompt: "no bypass" },
+        confirmation_token: "v1.fake.token",
+      },
+    });
+    assert.equal(tokenRejected.isError, true);
+    assert.equal(createCalls, 0);
+    assert.match(
+      tokenRejected.content[0]?.type === "text" ? tokenRejected.content[0].text : "",
+      /only used when the MCP client does not support form elicitation/,
+    );
+  } finally {
+    await elicitationClient.close();
+  }
+
+  // 2. Without elicitation, SPICY_MCP_AUTO_APPROVE_MAX_USD must not auto-approve retry or destructive purge/delete.
+  let apiCalls = 0;
+  const noElicit = await connectNoElicitation({
+    client: apiClient(() => {
+      apiCalls += 1;
+      return Promise.reject(new Error("API must not be called"));
+    }),
+    stateSecret: "0123456789abcdef0123456789abcdef",
+    autoApproveMaxUsd: "5.00",
+  });
+  try {
+    const retryResult = await noElicit.client.callTool({
+      name: "spicyapi_task_retry",
+      arguments: { taskId: "job_failed" },
+    });
+    assert.equal(retryResult.isError, true);
+    assert.equal(parseErrorJson(retryResult).code, "confirmation_required");
+
+    for (const call of [
+      { name: "spicyapi_task_purge", arguments: { taskId: "job_done" } },
+      { name: "spicyapi_asset_delete", arguments: { assetId: "ast_1" } },
+    ]) {
+      let succeeded = false;
+      try {
+        const res = await noElicit.client.callTool(call);
+        succeeded = res.isError !== true;
+      } catch {
+        // -32021 missing required client capability is expected.
+      }
+      assert.equal(succeeded, false, `${call.name} must remain blocked without elicitation`);
+    }
+    assert.equal(apiCalls, 0);
+  } finally {
+    await noElicit.close();
   }
 });

@@ -34,12 +34,14 @@ host.
 - **Node.js 22.13 or later** (`node --version`). `npx` ships with Node.js.
 - **A SpicyAPI API key** (below), and funds on the account for paid tasks. Browsing, quoting and
   reading results are free.
-- **An MCP client.** Creating, retrying and purging tasks additionally require a client that
-  supports MCP form **elicitation** (the protocol's way of asking the user a question). In a client
-  without it those three tools return an error, usually containing
-  `did not declare the required capability`. Nothing is created, reserved, charged or destroyed:
-  creation has fetched only its free quote by then, and retry and purge have sent no request. The
-  read-only tools still work.
+- **An MCP client.** Clients that support MCP form **elicitation** confirm billable and destructive
+  actions through the protocol's interactive prompt. Clients without form elicitation (such as
+  Claude Desktop and Claude Code) still work safely for `spicyapi_task_create` and
+  `spicyapi_task_retry`: by default they fail closed and return the free quote plus a signed
+  `confirmation_token` for a second confirmed call after you approve, or you can set
+  `SPICY_MCP_AUTO_APPROVE_MAX_USD` to auto-approve quoted task creation up to a local USD cap.
+  Irreversible content destruction (`spicyapi_task_purge` and `spicyapi_asset_delete`) still
+  requires form elicitation; without it nothing is destroyed and no request is sent.
 
 ## Get a key first
 
@@ -89,11 +91,42 @@ binary name, because this package ships two of them; plain `npx @spicyapi/mcp` f
 }
 ```
 
+Because Claude Desktop does not declare MCP form elicitation, `spicyapi_task_create` and
+`spicyapi_task_retry` stay fail-closed by default: the first call returns the free USD quote and a
+signed `confirmation_token`, and Claude repeats the call with `confirmation_token` only after you
+approve. To auto-approve quoted task creation up to a local USD cap instead, add
+`SPICY_MCP_AUTO_APPROVE_MAX_USD` to `env` (for example `"1.00"` or `"5.00"`):
+
+```json
+{
+  "mcpServers": {
+    "spicyapi": {
+      "command": "npx",
+      "args": ["--yes", "--package=@spicyapi/mcp", "spicyapi-mcp"],
+      "env": {
+        "SPICY_API_KEY": "YOUR_SPICY_API_KEY",
+        "SPICY_MCP_AUTO_APPROVE_MAX_USD": "1.00"
+      }
+    }
+  }
+}
+```
+
 ### Claude Code
 
 ```bash
 claude mcp add spicyapi \
   -e SPICY_API_KEY=$SPICY_API_KEY \
+  -- npx --yes --package=@spicyapi/mcp spicyapi-mcp
+```
+
+By default Claude Code uses the two-step `confirmation_token` flow described above. To auto-approve
+quoted task creation up to a local USD cap instead, pass `-e SPICY_MCP_AUTO_APPROVE_MAX_USD=1.00`:
+
+```bash
+claude mcp add spicyapi \
+  -e SPICY_API_KEY=$SPICY_API_KEY \
+  -e SPICY_MCP_AUTO_APPROVE_MAX_USD=1.00 \
   -- npx --yes --package=@spicyapi/mcp spicyapi-mcp
 ```
 
@@ -258,8 +291,8 @@ Hosts surface it wherever they list MCP prompts.
 | `spicyapi_upload_file`         | **`path`** (absolute; `~/`, and `~\` on Windows, is expanded), `contentType` (only when the extension is missing or wrong)                                                                                                         |
 | `spicyapi_download_url_create` | **`taskId`**, `key`                                                                                                                                                                                                                |
 | `spicyapi_task_quote`          | **`model`**, **`input`**, `callBackUrl`                                                                                                                                                                                            |
-| `spicyapi_task_create`         | **`model`**, **`input`**, `callBackUrl`, `idempotencyKey`, `retentionSeconds`                                                                                                                                                      |
-| `spicyapi_task_retry`          | **`taskId`**, `idempotencyKey`                                                                                                                                                                                                     |
+| `spicyapi_task_create`         | **`model`**, **`input`**, `callBackUrl`, `idempotencyKey`, `retentionSeconds`, `confirmation_token`                                                                                                                                |
+| `spicyapi_task_retry`          | **`taskId`**, `idempotencyKey`, `confirmation_token`                                                                                                                                                                               |
 | `spicyapi_task_purge`          | **`taskId`**                                                                                                                                                                                                                       |
 | `spicyapi_assets_list`         | `kind` (`image` / `video` / `audio`), `source` (array of `task_output` / `upload` / `url`), `query`, `favorite`, `collectionId`, `entityId`, `sort` (`recent` / `oldest` / `name` / `size`), `cursor`, `limit` (1–100, default 20) |
 | `spicyapi_assets_usage_get`    | none                                                                                                                                                                                                                               |
@@ -309,8 +342,27 @@ bypass that confirmation.**
   — the quote shown in the question was already fetched. Retry and purge send no request before
   confirmation, so theirs ends in `no SpicyAPI request was made`. Leave any "auto-accept
   elicitation" setting off for this server.
-- **No elicitation, no spending.** A client without form elicitation cannot answer the question, so
-  creation fails right after the free quote and nothing is created or charged.
+- **Clients without form elicitation stay fail-closed by default, with two explicit opt-in paths.**
+  In a client that does not declare MCP form elicitation (such as Claude Desktop or Claude Code):
+  - **Two-step `confirmation_token` (default):** the first `spicyapi_task_create` call fetches only
+    the free quote and refuses creation (`code: "confirmation_required"`), returning the quote and a
+    signed `confirmation_token` bound to those exact arguments, quote and idempotency key. After you
+    explicitly approve the quoted USD cost, the assistant calls `spicyapi_task_create` again with
+    the unchanged arguments plus `confirmation_token`. Any argument change, tampering, or expiry
+    rejects the call with zero tasks created. `spicyapi_task_retry` uses the same two-step token
+    flow without calling SpicyAPI on the first step.
+  - **Local USD cap (`SPICY_MCP_AUTO_APPROVE_MAX_USD`):** set `SPICY_MCP_AUTO_APPROVE_MAX_USD` in
+    the server `env` block to a positive decimal USD amount up to `1000` (for example `"1.00"` or
+    `"5.00"`). When the client lacks form elicitation, `spicyapi_task_create` still fetches the real
+    free quote first: if `estimatedCost` is less than or equal to the configured cap, it creates the
+    task and records `approval.method: "auto_approve_max_usd"` in the result; if `estimatedCost`
+    exceeds the cap, it refuses (`code: "auto_approve_limit_exceeded"`) and returns the quote plus a
+    `confirmation_token` for explicit approval. Invalid values fail closed
+    (`code: "invalid_auto_approve_max_usd"`) without creating a task. Because retries carry no
+    quote, `SPICY_MCP_AUTO_APPROVE_MAX_USD` never auto-approves `spicyapi_task_retry`, and it never
+    bypasses elicitation in clients that do support form elicitation.
+  - Irreversible content removal (`spicyapi_task_purge` and `spicyapi_asset_delete`) is never
+    auto-approved and still requires form elicitation.
 - **Quotes last five minutes.** Confirming after that fails with `40901`; ask again for a fresh
   quote.
 - **Retry confirmations carry no price.** A retry is a new task at the model's current price; use
@@ -341,9 +393,10 @@ detected language, and layer decomposition returns one image per layer, stacked 
 `output.assets[].layer.zIndex`. Embedding models return vectors in `output.embeddings`; when they
 add up to more than 2,048 numbers, `spicyapi_task_get` and `spicyapi_task_wait` replace each vector
 with its length and first eight values and say so in `output.embeddings.summary` — read the full
-vectors with the SDK, the CLI or `POST /v1/embeddings`. Image-to-3D and text-to-3D return one `mesh`
-asset (a `.glb` file), vector models return `image/svg+xml` images, and video translation can add a
-`subtitle` asset (`.srt`).
+vectors with the SDK, the CLI or `POST /v1/embeddings`. Decision models return structured answers in
+`output.decision`. 3D models return one `mesh` asset (`.glb`, `.fbx` or `.stl`), vector models
+return `image/svg+xml` images, stem separation labels each `audio` asset with `stem`, and video
+translation can add a `subtitle` asset (`.srt`).
 
 `spicyapi_task_wait` polls adaptively by default, starting at about two seconds and backing off to
 at most ten. Set `intervalSeconds` only for a fixed interval. Waiting is bounded to 60 seconds by
@@ -385,13 +438,14 @@ a model input field. There is no separate commit tool: nothing on the MCP side e
 half-finished upload. Split-step uploads (ticket, `PUT`, commit) belong to SDK code, which finishes
 them with `commitUploadedFile`. Images (JPEG, PNG, WebP, GIF) up to 10 MiB; MP4 / WebM video and MP3
 / WAV audio up to 90 MiB; reference documents up to 90 MiB — PDF, Word, Excel, PowerPoint, Keynote,
-Pages, Numbers, plain text and Markdown — for fields such as `reference_file_url`; LoRA weights
-(`.safetensors`, up to 2 GiB) for `loras[].path`. Content type is inferred from the extension.
-Public HTTPS media URLs need no upload. Relative paths are refused; a leading `~/` (and `~\` on
-Windows) is expanded to the home directory. If the extension is not recognised, nothing is uploaded
-and the error lists every extension the tool infers: `gif`, `jpeg`, `jpg`, `png`, `webp`, `mp4`,
-`webm`, `mp3`, `wav`, `pdf`, `doc`, `docx`, `xls`, `xlsx`, `ppt`, `pptx`, `key`, `pages`, `numbers`,
-`txt`, `md`, `markdown`, `safetensors`.
+Pages, Numbers, plain text and Markdown — for fields such as `reference_file_url`; 3D models
+(`.glb`, `.fbx`, `.obj`, `.stl`, up to 90 MiB) for `mesh_url`; and LoRA weights (`.safetensors`, up
+to 2 GiB) for `loras[].path`. Content type is inferred from the extension. Public HTTPS media URLs
+need no upload. Relative paths are refused; a leading `~/` (and `~\` on Windows) is expanded to the
+home directory. If the extension is not recognised, nothing is uploaded and the error lists every
+extension the tool infers: `gif`, `jpeg`, `jpg`, `png`, `webp`, `mp4`, `webm`, `mp3`, `wav`, `pdf`,
+`doc`, `docx`, `xls`, `xlsx`, `ppt`, `pptx`, `key`, `pages`, `numbers`, `txt`, `md`, `safetensors`,
+`markdown`, `glb`, `fbx`, `obj`, `stl`.
 
 The server reads only under the user's home directory. Symlinks are resolved before the check, so a
 link pointing out of an allowed root is refused. The guard exists for prompt injection — a path that
@@ -455,14 +509,15 @@ See the asset library guide:
 
 ## Environment variables
 
-| Variable                 | Used by             | Meaning                                                                                                                           |
-| ------------------------ | ------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `SPICY_API_KEY`          | both entrypoints    | Your API key. Required for everything except status and docs search                                                               |
-| `SPICY_MCP_UPLOAD_ROOTS` | both entrypoints    | Directories `spicyapi_upload_file` and `spicyapi_asset_save` may read, separated by `:` (`;` on Windows). Default: home directory |
-| `SPICY_MCP_HTTP_TOKEN`   | `spicyapi-mcp-http` | Required bearer token, at least 32 bytes, different from `SPICY_API_KEY`                                                          |
-| `SPICY_MCP_HOST`         | `spicyapi-mcp-http` | `127.0.0.1` (default), `localhost` or `::1`; anything else is refused                                                             |
-| `SPICY_MCP_PORT`         | `spicyapi-mcp-http` | Port, default `8765`                                                                                                              |
-| `HTTPS_PROXY`            | both entrypoints    | Send API calls through this proxy; see [Behind a proxy](#behind-a-proxy)                                                          |
+| Variable                         | Used by             | Meaning                                                                                                                                                                                     |
+| -------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SPICY_API_KEY`                  | both entrypoints    | Your API key. Required for everything except status and docs search                                                                                                                         |
+| `SPICY_MCP_AUTO_APPROVE_MAX_USD` | both entrypoints    | Optional positive USD decimal cap (up to `1000`, e.g. `1.00` or `5.00`) to auto-approve quoted `spicyapi_task_create` calls in clients without form elicitation; invalid values fail closed |
+| `SPICY_MCP_UPLOAD_ROOTS`         | both entrypoints    | Directories `spicyapi_upload_file` and `spicyapi_asset_save` may read, separated by `:` (`;` on Windows). Default: home directory                                                           |
+| `SPICY_MCP_HTTP_TOKEN`           | `spicyapi-mcp-http` | Required bearer token, at least 32 bytes, different from `SPICY_API_KEY`                                                                                                                    |
+| `SPICY_MCP_HOST`                 | `spicyapi-mcp-http` | `127.0.0.1` (default), `localhost` or `::1`; anything else is refused                                                                                                                       |
+| `SPICY_MCP_PORT`                 | `spicyapi-mcp-http` | Port, default `8765`                                                                                                                                                                        |
+| `HTTPS_PROXY`                    | both entrypoints    | Send API calls through this proxy; see [Behind a proxy](#behind-a-proxy)                                                                                                                    |
 
 ## Behind a proxy
 
@@ -510,27 +565,29 @@ Loopback means only programs on the same computer can connect — not other devi
 
 ## Troubleshooting
 
-| Symptom                                                                  | Fix                                                                                                                                                   |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No SpicyAPI tools in the client                                          | Restart the client fully; validate the JSON (no comments or trailing commas); check the file path; check `node --version` is 22.13 or later           |
-| `npx: command not found` / `spawn npx ENOENT`                            | Install Node.js from nodejs.org, or use the absolute path from `which npx` / `where npx`; on Windows try `"command": "cmd"` with `/c npx …` args      |
-| `could not determine executable to run`                                  | Add `--package=@spicyapi/mcp` before `spicyapi-mcp`                                                                                                   |
-| `SPICY_API_KEY is required for authenticated API operations`             | The key is not reaching the server: fix the `env` block, or re-add the server from a shell where the key is exported                                  |
-| `HTTPS_PROXY is set, but this request did not use it`                    | Update Node.js to 22.21+ or 24+, or add `NODE_USE_ENV_PROXY=1` to the `env` block; see [Behind a proxy](#behind-a-proxy)                              |
-| `401`                                                                    | Key mistyped, revoked or expired — create a new key                                                                                                   |
-| `40201` / `40202` / `40301`                                              | Top up; raise the key's cap or wait for the UTC reset; allow the model on the key                                                                     |
-| `40310`                                                                  | Verify your account email: open the link we sent, or send a new one from the console                                                                  |
-| `40003`                                                                  | The uploaded bytes do not match their ticket; call `spicyapi_upload_file` again and use the new `spicy://` URI                                        |
-| `40004`                                                                  | No deployment can serve that exact combination of settings; change the parameter named in the message against the model's schema, do not just retry   |
-| `503`                                                                    | A dependency is briefly unavailable; wait for `Retry-After`, then repeat the call                                                                     |
-| `50302`                                                                  | A synchronous generation failed upstream and was already refunded; sending the same request again is safe                                             |
-| `did not declare the required capability`                                | The client lacks elicitation support; nothing was created or charged (creation fetched only its free quote). Update it, or use the CLI for paid tasks |
-| `confirmed request state does not match the current tool arguments`      | The request changed after the question was asked; start the creation again                                                                            |
-| `40901`                                                                  | Quote expired or price changed; quote and confirm again                                                                                               |
-| `path must be absolute` / `no such file` / `may only read files under …` | Give the full path; check it exists; move the file under an allowed root                                                                              |
-| `cannot tell the file type from its extension; …`                        | Rename the file with a listed extension, or pass `contentType`                                                                                        |
-| `operation declined; …`                                                  | The confirmation was declined or cancelled; the message says whether only the free quote had been requested                                           |
-| `task … did not reach a terminal state within …`                         | The task is still running — wait again or look it up later; it was not cancelled                                                                      |
+| Symptom                                                                  | Fix                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No SpicyAPI tools in the client                                          | Restart the client fully; validate the JSON (no comments or trailing commas); check the file path; check `node --version` is 22.13 or later                                                                                                           |
+| `npx: command not found` / `spawn npx ENOENT`                            | Install Node.js from nodejs.org, or use the absolute path from `which npx` / `where npx`; on Windows try `"command": "cmd"` with `/c npx …` args                                                                                                      |
+| `could not determine executable to run`                                  | Add `--package=@spicyapi/mcp` before `spicyapi-mcp`                                                                                                                                                                                                   |
+| `SPICY_API_KEY is required for authenticated API operations`             | The key is not reaching the server: fix the `env` block, or re-add the server from a shell where the key is exported                                                                                                                                  |
+| `HTTPS_PROXY is set, but this request did not use it`                    | Update Node.js to 22.21+ or 24+, or add `NODE_USE_ENV_PROXY=1` to the `env` block; see [Behind a proxy](#behind-a-proxy)                                                                                                                              |
+| `401`                                                                    | Key mistyped, revoked or expired — create a new key                                                                                                                                                                                                   |
+| `40201` / `40202` / `40301`                                              | Top up; raise the key's cap or wait for the UTC reset; allow the model on the key                                                                                                                                                                     |
+| `40310`                                                                  | Verify your account email: open the link we sent, or send a new one from the console                                                                                                                                                                  |
+| `40003`                                                                  | The uploaded bytes do not match their ticket; call `spicyapi_upload_file` again and use the new `spicy://` URI                                                                                                                                        |
+| `40004`                                                                  | No deployment can serve that exact combination of settings; change the parameter named in the message against the model's schema, do not just retry                                                                                                   |
+| `503`                                                                    | A dependency is briefly unavailable; wait for `Retry-After`, then repeat the call                                                                                                                                                                     |
+| `50302`                                                                  | A synchronous generation failed upstream and was already refunded; sending the same request again is safe                                                                                                                                             |
+| `confirmation_required` / `auto_approve_limit_exceeded`                  | The client lacks form elicitation (or the quote exceeds `SPICY_MCP_AUTO_APPROVE_MAX_USD`); nothing was created or charged. Re-call with the returned `confirmation_token` after explicit user approval, or set/raise `SPICY_MCP_AUTO_APPROVE_MAX_USD` |
+| `invalid_auto_approve_max_usd`                                           | `SPICY_MCP_AUTO_APPROVE_MAX_USD` is not a positive decimal USD amount up to `1000` (e.g. `1.00` or `5.00`); fix or unset it                                                                                                                           |
+| `did not declare the required capability`                                | The client lacks form elicitation support for a destructive tool (`spicyapi_task_purge` or `spicyapi_asset_delete`); nothing was destroyed. Use an elicitation-capable client or the CLI                                                              |
+| `confirmed request state does not match the current tool arguments`      | The request changed after the question was asked; start the creation again                                                                                                                                                                            |
+| `40901`                                                                  | Quote expired or price changed; quote and confirm again                                                                                                                                                                                               |
+| `path must be absolute` / `no such file` / `may only read files under …` | Give the full path; check it exists; move the file under an allowed root                                                                                                                                                                              |
+| `cannot tell the file type from its extension; …`                        | Rename the file with a listed extension, or pass `contentType`                                                                                                                                                                                        |
+| `operation declined; …`                                                  | The confirmation was declined or cancelled; the message says whether only the free quote had been requested                                                                                                                                           |
+| `task … did not reach a terminal state within …`                         | The task is still running — wait again or look it up later; it was not cancelled                                                                                                                                                                      |
 
 Errors from the API carry `status`, `code` and `requestId`; keep the request ID for support. See
 [Errors](https://docs.spicyapi.ai/docs/errors) for every code.
@@ -548,12 +605,13 @@ tool to add. The catalogue's text models are served by the compatible layers ins
 `POST /v1/chat/completions` and `POST /v1/responses` (OpenAI), `POST /v1/messages` (Anthropic) and
 `POST /v1beta/models/{model}:generateContent` (Google Gemini), all under `https://api.spicyapi.ai` —
 so a client that already speaks one of those protocols only needs its base URL pointed at SpicyAPI.
-Embedding and text-to-speech models also answer at `POST /v1/embeddings` and
-`POST /v1/audio/speech`. Live voice and live transcription use the
-`wss://api.spicyapi.ai/v1/realtime` WebSocket, which a tool call cannot hold open; a task created
-here runs a single bounded turn instead — see the
-[realtime guide](https://docs.spicyapi.ai/docs/realtime-audio). Use native `jobs/stream` when you
-need quote confirmation and the platform event envelope — see the
+Embedding, image and text-to-speech models also answer at `POST /v1/embeddings`,
+`POST /v1/images/generations`, `POST /v1/images/edits` and `POST /v1/audio/speech`. Live voice and
+live transcription use the `wss://api.spicyapi.ai/v1/realtime` WebSocket, which a tool call cannot
+hold open; a task created here runs a single bounded turn instead — see the
+[realtime guide](https://docs.spicyapi.ai/docs/realtime-audio). Managed multi-step preset pipelines
+are also available at `/api/v1/workflows`. Use native `jobs/stream` when you need quote confirmation
+and the platform event envelope — see the
 [chat streaming guide](https://docs.spicyapi.ai/docs/quotes-and-compatibility).
 
 Text models that read images, video or audio take them as message parts, and the `spicy://f/…` URI
@@ -561,8 +619,9 @@ from `spicyapi_upload_file` is what goes in an `image_url`, `video_url` or `audi
 and audio parts are carried by Chat Completions and `jobs/stream`) — see
 [sending media to a text model](https://docs.spicyapi.ai/docs/text-and-streaming#media-input).
 
-It cannot cancel an accepted task — no public API can — and it never answers a billing confirmation
-on your behalf.
+It cannot cancel an accepted task — no public API can — and by default it never approves spending
+without explicit confirmation (unless you explicitly opt in via `SPICY_MCP_AUTO_APPROVE_MAX_USD` for
+clients that lack form elicitation).
 
 ## More
 

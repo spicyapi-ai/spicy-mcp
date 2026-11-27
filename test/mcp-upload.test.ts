@@ -273,6 +273,10 @@ void test("reference documents upload with their type named on this side, becaus
     ["slides.key", "application/vnd.apple.keynote"],
     ["script.txt", "text/plain"],
     ["voice.mp3", "audio/mpeg"],
+    ["mesh.glb", "model/gltf-binary"],
+    ["rig.fbx", "model/x-fbx"],
+    ["statue.obj", "model/obj"],
+    ["part.STL", "model/stl"],
   ];
   for (const [name, expected] of cases) {
     const path = await tempFile(name, "%PDF-1.7\n");
@@ -312,7 +316,7 @@ void test("an unrecognised extension is refused before any request, naming docum
     assert.equal(result.isError, true);
     assert.equal(seen.tickets, 0, "no ticket may be requested for a file whose type is unknown");
     const text = JSON.stringify(result.content);
-    for (const extension of ["png", "mp4", "wav", "pdf", "pptx", "md"]) {
+    for (const extension of ["png", "mp4", "wav", "pdf", "pptx", "md", "glb", "fbx", "obj", "stl"]) {
       assert.match(text, new RegExp(`\\b${extension}\\b`), `${extension} is missing from the list`);
     }
 

@@ -5,11 +5,13 @@ import { homedir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
 import {
   acceptedContent,
+  CLIENT_CAPABILITIES_META_KEY,
   createRequestStateCodec,
   inputRequired,
   inputResponse,
   McpServer,
   type CallToolResult,
+  type ClientCapabilities,
   type InputRequiredResult,
   type McpServerFactory,
   type ServerContext,
@@ -23,6 +25,7 @@ import {
   SpicyApiError,
   SpicyClient,
   type SpicyClientOptions,
+  type UploadContentType,
 } from "@spicyapi/sdk";
 
 import { expandHomePath, splitUploadRoots } from "./upload-paths.js";
@@ -31,6 +34,10 @@ import { inferUploadContentType, UPLOAD_CONTENT_TYPES } from "./upload-types.js"
 const SERVER_NAME = "spicyapi";
 const SERVER_VERSION = MCP_VERSION;
 const CONFIRMATION_KEY = "confirm_billable_operation";
+const AUTO_APPROVE_MAX_USD_ENV = "SPICY_MCP_AUTO_APPROVE_MAX_USD";
+const MAX_AUTO_APPROVE_USD = "1000";
+const MAX_AUTO_APPROVE_DECIMALS = 9;
+const NON_NEGATIVE_USD_DECIMAL = /^[0-9]+(?:\.[0-9]+)?$/;
 
 const emptySchema = z.object({});
 const confirmationSchema = z.object({ confirm: z.boolean() });
@@ -257,14 +264,25 @@ const uploadedFileSchema = z
 const downloadTicketSchema = z
   .object({ key: z.string(), url: z.string(), expiresAt: z.string() })
   .passthrough();
+const approvalMetadataSchema = z.object({
+  method: z.enum(["elicitation", "auto_approve_max_usd", "confirmation_token"]),
+  maxUsd: usdStringSchema.optional(),
+  quotedEstimatedCost: usdStringSchema.optional(),
+  quotedMaxCharge: usdStringSchema.optional(),
+  quoteId: z.string().optional(),
+});
 const createTaskResultSchema = z
   .object({ taskId: z.string(), state: taskStateSchema, estimatedCost: usdStringSchema })
   .passthrough();
 const retryTaskResultSchema = createTaskResultSchema.extend({ sourceTaskId: z.string() });
 const confirmedCreateTaskResultSchema = createTaskResultSchema.extend({
   idempotencyKey: z.string(),
+  approval: approvalMetadataSchema.optional(),
 });
-const confirmedRetryTaskResultSchema = retryTaskResultSchema.extend({ idempotencyKey: z.string() });
+const confirmedRetryTaskResultSchema = retryTaskResultSchema.extend({
+  idempotencyKey: z.string(),
+  approval: approvalMetadataSchema.optional(),
+});
 
 /* Not every result is a file, and an agent reads the tool description rather than the README: one
    that only knew about output.assets[].url reported finished transcriptions as having produced
@@ -477,6 +495,14 @@ const billableStateSchema = z.object({
 });
 type BillableState = z.infer<typeof billableStateSchema>;
 
+const confirmationTokenStateSchema = z.object({
+  action: z.enum(["create_task", "retry_task"]),
+  fingerprint: z.string(),
+  idempotencyKey: z.string(),
+  quote: taskQuoteSchema.optional(),
+});
+type ConfirmationTokenState = z.infer<typeof confirmationTokenStateSchema>;
+
 export const SPICYAPI_MCP_TOOLS = [
   "spicyapi_service_status",
   "spicyapi_docs_search",
@@ -508,6 +534,7 @@ export interface SpicyMcpFactoryOptions {
   stateSecret?: string | Uint8Array;
   stateTtlSeconds?: number;
   principalBinding?: string;
+  autoApproveMaxUsd?: string | number;
   onError?: (error: Error) => void;
 }
 
@@ -675,6 +702,109 @@ function fingerprint(action: BillableState["action"], args: unknown): string {
     .digest("hex");
 }
 
+function stripArgs(
+  args: Record<string, unknown>,
+  omittedKeys: readonly string[],
+): Record<string, unknown> {
+  const omitted = new Set(omittedKeys);
+  return Object.fromEntries(Object.entries(args).filter(([key]) => !omitted.has(key)));
+}
+
+function confirmationFingerprint(
+  action: ConfirmationTokenState["action"],
+  args: Record<string, unknown>,
+): string {
+  return fingerprint(action, stripArgs(args, ["confirmation_token", "idempotencyKey"]));
+}
+
+function parseNonNegativeDecimal(raw: string): { intPart: string; fracPart: string } | undefined {
+  if (!NON_NEGATIVE_USD_DECIMAL.test(raw)) return undefined;
+  const [intPart = "0", fracPart = ""] = raw.split(".");
+  return { intPart, fracPart };
+}
+
+function compareNonNegativeDecimals(left: string, right: string): number {
+  const a = parseNonNegativeDecimal(left);
+  const b = parseNonNegativeDecimal(right);
+  if (!a || !b) {
+    throw new RangeError(`invalid non-negative USD decimal: ${left} vs ${right}`);
+  }
+  const scale = Math.max(a.fracPart.length, b.fracPart.length);
+  const leftScaled = BigInt(a.intPart + a.fracPart.padEnd(scale, "0"));
+  const rightScaled = BigInt(b.intPart + b.fracPart.padEnd(scale, "0"));
+  if (leftScaled < rightScaled) return -1;
+  if (leftScaled > rightScaled) return 1;
+  return 0;
+}
+
+type AutoApprovePolicy =
+  | { status: "unset" }
+  | { status: "valid"; maxUsd: string }
+  | { status: "invalid"; reason: string };
+
+function parseAutoApproveMaxUsd(raw: string | number | undefined): AutoApprovePolicy {
+  if (raw === undefined) return { status: "unset" };
+  let text: string;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return { status: "invalid", reason: "must be a positive finite USD amount" };
+    }
+    text = String(raw);
+  } else {
+    text = raw.trim();
+    if (text === "") return { status: "unset" };
+  }
+  const parsed = parseNonNegativeDecimal(text);
+  if (!parsed) {
+    return {
+      status: "invalid",
+      reason: "must be a plain positive decimal USD amount such as 1.00 or 5.00",
+    };
+  }
+  if (parsed.fracPart.length > MAX_AUTO_APPROVE_DECIMALS) {
+    return {
+      status: "invalid",
+      reason: `supports at most ${MAX_AUTO_APPROVE_DECIMALS} decimal places`,
+    };
+  }
+  if (compareNonNegativeDecimals(text, "0") <= 0) {
+    return { status: "invalid", reason: "must be greater than 0" };
+  }
+  if (compareNonNegativeDecimals(text, MAX_AUTO_APPROVE_USD) > 0) {
+    return { status: "invalid", reason: `must not exceed USD ${MAX_AUTO_APPROVE_USD}` };
+  }
+  return { status: "valid", maxUsd: text };
+}
+
+function resolvedClientCapabilities(
+  server: McpServer,
+  ctx: ServerContext,
+): ClientCapabilities | undefined {
+  const envelope = ctx.mcpReq.envelope as
+    | Partial<Record<string, ClientCapabilities | undefined>>
+    | undefined;
+  const envelopeCapabilities = envelope?.[CLIENT_CAPABILITIES_META_KEY];
+  if (envelopeCapabilities !== undefined) return envelopeCapabilities;
+  return server.server.getClientCapabilities();
+}
+
+function supportsFormElicitation(capabilities: ClientCapabilities | undefined): boolean {
+  const elicitation = capabilities?.elicitation;
+  if (elicitation === undefined || elicitation === null || typeof elicitation !== "object") {
+    return false;
+  }
+  const record = elicitation as Record<string, unknown>;
+  if (record.form !== undefined) return true;
+  return record.url === undefined;
+}
+
+function structuredToolError(payload: Record<string, unknown>): CallToolResult {
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
 /* Whatever is said after a user declines has to be true of every action.
    Creating a task has already taken a quote before the confirmation appears - a quote creates no
    task, holds no funds and costs nothing, but it is a genuine SpicyAPI request, so "no SpicyAPI
@@ -711,10 +841,16 @@ function stateKey(options: SpicyMcpFactoryOptions): Uint8Array {
 export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): McpServerFactory {
   const client = options.client ?? new SpicyClient(options.clientOptions);
   const principalBinding = options.principalBinding ?? "local-spicyapi-user";
+  const secret = stateKey(options);
   const codec = createRequestStateCodec<BillableState>({
-    key: stateKey(options),
+    key: secret,
     ttlSeconds: options.stateTtlSeconds ?? 600,
     bind: (ctx) => `${ctx.mcpReq.method}\0${principalBinding}`,
+  });
+  const confirmationCodec = createRequestStateCodec<ConfirmationTokenState>({
+    key: createHash("sha256").update("spicyapi.mcp.confirmation_token\0").update(secret).digest(),
+    ttlSeconds: options.stateTtlSeconds ?? 300,
+    bind: (ctx) => `confirmation_token\0${ctx.mcpReq.method}\0${principalBinding}`,
   });
 
   return () => {
@@ -722,7 +858,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
       { name: SERVER_NAME, version: SERVER_VERSION },
       {
         instructions:
-          "Use the live model catalog as the only source of model IDs and input schemas; reuse a complete model record already obtained in this workflow. Task creation quotes internally and requires user confirmation; do not call the separate quote tool first unless comparing prices. Retry also requires confirmation. Read ready output.assets[].url directly without a download-ticket call. Health and balance tools are optional diagnostics. Never invent cancellation APIs; they are not part of the public contract. Content destruction does exist: spicyapi_task_purge removes a terminal task's generated media, result payload, prompt and other input text while leaving the billing record intact, and it is irreversible, so call it only when the user asked for that specific task. When the user refers to a file on their own computer, call spicyapi_upload_file with the absolute path and put the returned spicy:// URI in the model input; ask the user for the full path rather than guessing a folder. To keep a file for later generations, save it with spicyapi_asset_save and use the returned spicy://a/<id> uri in any media field; saved assets stay until deleted, while spicy://f/ uploads expire after a day. When the user mentions a file they saved before, find it with spicyapi_assets_list.",
+          "Use the live model catalog as the only source of model IDs and input schemas; reuse a complete model record already obtained in this workflow. Task creation quotes internally and requires user confirmation; do not call the separate quote tool first unless comparing prices. In MCP clients that do not support form elicitation, spicyapi_task_create returns the free quote and a signed confirmation_token (unless SPICY_MCP_AUTO_APPROVE_MAX_USD covers the quoted estimatedCost) — never pass confirmation_token without explicit user approval for that quote. Retry also requires confirmation. Read ready output.assets[].url directly without a download-ticket call. Health and balance tools are optional diagnostics. Never invent cancellation APIs; they are not part of the public contract. Content destruction does exist: spicyapi_task_purge removes a terminal task's generated media, result payload, prompt and other input text while leaving the billing record intact, and it is irreversible, so call it only when the user asked for that specific task. When the user refers to a file on their own computer, call spicyapi_upload_file with the absolute path and put the returned spicy:// URI in the model input; ask the user for the full path rather than guessing a folder. To keep a file for later generations, save it with spicyapi_asset_save and use the returned spicy://a/<id> uri in any media field; saved assets stay until deleted, while spicy://f/ uploads expire after a day. When the user mentions a file they saved before, find it with spicyapi_assets_list.",
         cacheHints: {
           "tools/list": { ttlMs: 60_000, cacheScope: "private" },
           "resources/list": { ttlMs: 300_000, cacheScope: "public" },
@@ -734,6 +870,51 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
     );
     server.server.onerror = (error) => (options.onError ?? console.error)(error);
 
+    async function executeWithRecovery(
+      idempotencyKey: string,
+      quote: z.infer<typeof taskQuoteSchema> | undefined,
+      execute: (
+        idempotencyKey: string,
+        quote?: z.infer<typeof taskQuoteSchema>,
+      ) => Promise<unknown>,
+      approval?: z.infer<typeof approvalMetadataSchema>,
+    ): Promise<CallToolResult> {
+      try {
+        const output = await execute(idempotencyKey, quote);
+        if (approval !== undefined && output !== null && typeof output === "object") {
+          return jsonResult({ ...(output as Record<string, unknown>), approval });
+        }
+        return jsonResult(output);
+      } catch (error) {
+        const result = toolError(error);
+        result.content.push({
+          type: "text",
+          text: JSON.stringify({
+            idempotencyKey,
+            recovery:
+              "Reuse this idempotencyKey with the unchanged request after an uncertain response.",
+          }),
+        });
+        return result;
+      }
+    }
+
+    async function fetchQuote(
+      args: Record<string, unknown>,
+      ctx: ServerContext,
+    ): Promise<z.infer<typeof taskQuoteSchema>> {
+      return taskQuoteSchema.parse(
+        await client.quoteTask(
+          {
+            model: String(args.model),
+            input: args.input as Record<string, unknown>,
+            ...(typeof args.callBackUrl === "string" ? { callBackUrl: args.callBackUrl } : {}),
+          },
+          { signal: ctx.mcpReq.signal },
+        ),
+      );
+    }
+
     async function requireUserConfirmation(
       action: BillableState["action"],
       args: Record<string, unknown>,
@@ -744,7 +925,178 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         quote?: z.infer<typeof taskQuoteSchema>,
       ) => Promise<unknown>,
     ): Promise<CallToolResult | InputRequiredResult> {
-      const expectedFingerprint = fingerprint(action, args);
+      const suppliedConfirmationToken =
+        typeof args.confirmation_token === "string" ? args.confirmation_token : undefined;
+      const canElicit = supportsFormElicitation(resolvedClientCapabilities(server, ctx));
+      const suppliedKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined;
+
+      if (canElicit && suppliedConfirmationToken !== undefined) {
+        return toolError(
+          new Error(
+            "confirmation_token is only used when the MCP client does not support form elicitation; omit confirmation_token and confirm through the client prompt",
+          ),
+        );
+      }
+
+      if (!canElicit && (action === "create_task" || action === "retry_task")) {
+        const expectedTokenFingerprint = confirmationFingerprint(action, args);
+
+        if (suppliedConfirmationToken !== undefined) {
+          let verified: unknown;
+          try {
+            verified = await confirmationCodec.verify(suppliedConfirmationToken, ctx);
+          } catch (error) {
+            const expired = error instanceof Error && error.message === "expired";
+            return toolError(
+              new Error(
+                expired
+                  ? "confirmation_token has expired; call this tool again without confirmation_token to request a fresh confirmation"
+                  : "invalid confirmation_token; call this tool again without confirmation_token to request a fresh confirmation",
+              ),
+            );
+          }
+          const parsedToken = confirmationTokenStateSchema.safeParse(verified);
+          if (!parsedToken.success) {
+            return toolError(
+              new Error(
+                "invalid confirmation_token; call this tool again without confirmation_token to request a fresh confirmation",
+              ),
+            );
+          }
+          const tokenState = parsedToken.data;
+          const idempotencyMismatch =
+            suppliedKey !== undefined && suppliedKey !== tokenState.idempotencyKey;
+          if (
+            tokenState.action !== action ||
+            tokenState.fingerprint !== expectedTokenFingerprint ||
+            idempotencyMismatch ||
+            (action === "create_task" && tokenState.quote === undefined)
+          ) {
+            return toolError(
+              new Error(
+                "confirmation_token does not match the current tool arguments; call this tool again without confirmation_token to request a fresh confirmation",
+              ),
+            );
+          }
+          return executeWithRecovery(tokenState.idempotencyKey, tokenState.quote, execute, {
+            method: "confirmation_token",
+            ...(tokenState.quote
+              ? {
+                  quotedEstimatedCost: tokenState.quote.estimatedCost,
+                  quotedMaxCharge: tokenState.quote.maxCharge,
+                  quoteId: tokenState.quote.quoteId,
+                }
+              : {}),
+          });
+        }
+
+        const idempotencyKey = suppliedKey ?? randomUUID();
+
+        if (action === "create_task") {
+          const autoApprove = parseAutoApproveMaxUsd(
+            options.autoApproveMaxUsd ?? process.env[AUTO_APPROVE_MAX_USD_ENV],
+          );
+          if (autoApprove.status === "invalid") {
+            return structuredToolError({
+              error: `${AUTO_APPROVE_MAX_USD_ENV} is invalid (${autoApprove.reason}); no task was created and no funds were reserved or charged.`,
+              code: "invalid_auto_approve_max_usd",
+              nextSteps: [
+                `Set ${AUTO_APPROVE_MAX_USD_ENV} to a positive decimal USD amount up to ${MAX_AUTO_APPROVE_USD} (for example, 1.00 or 5.00), or unset it to use two-step confirmation_token approval.`,
+              ],
+            });
+          }
+
+          let quote: z.infer<typeof taskQuoteSchema>;
+          try {
+            quote = await fetchQuote(args, ctx);
+          } catch (error) {
+            return toolError(error);
+          }
+
+          if (autoApprove.status === "valid") {
+            const withinLimit =
+              parseNonNegativeDecimal(quote.estimatedCost) !== undefined &&
+              compareNonNegativeDecimals(quote.estimatedCost, autoApprove.maxUsd) <= 0;
+            if (withinLimit) {
+              return executeWithRecovery(idempotencyKey, quote, execute, {
+                method: "auto_approve_max_usd",
+                maxUsd: autoApprove.maxUsd,
+                quotedEstimatedCost: quote.estimatedCost,
+                quotedMaxCharge: quote.maxCharge,
+                quoteId: quote.quoteId,
+              });
+            }
+            const confirmationToken = await confirmationCodec.mint(
+              {
+                action: "create_task",
+                fingerprint: expectedTokenFingerprint,
+                idempotencyKey,
+                quote,
+              },
+              ctx,
+            );
+            return structuredToolError({
+              error: `Estimated cost USD ${quote.estimatedCost} exceeds ${AUTO_APPROVE_MAX_USD_ENV} (USD ${autoApprove.maxUsd}); no task was created and no funds were reserved or charged (only the free price quote was requested).`,
+              code: "auto_approve_limit_exceeded",
+              autoApproveMaxUsd: autoApprove.maxUsd,
+              quote,
+              idempotencyKey,
+              confirmation_token: confirmationToken,
+              nextSteps: [
+                `Show the user the quote for ${String(args.model)} (estimated cost: USD ${quote.estimatedCost}, maximum charge: USD ${quote.maxCharge}, expires: ${quote.expiresAt}) and ask for explicit approval.`,
+                "If the user explicitly approves, call spicyapi_task_create again with the unchanged arguments plus confirmation_token.",
+                `Or raise ${AUTO_APPROVE_MAX_USD_ENV} in your MCP server configuration for future requests.`,
+              ],
+            });
+          }
+
+          const confirmationToken = await confirmationCodec.mint(
+            {
+              action: "create_task",
+              fingerprint: expectedTokenFingerprint,
+              idempotencyKey,
+              quote,
+            },
+            ctx,
+          );
+          return structuredToolError({
+            error:
+              "This MCP client does not support form elicitation, so billable task creation requires explicit confirmation. No task was created and no funds were reserved or charged (only the free price quote was requested).",
+            code: "confirmation_required",
+            quote,
+            idempotencyKey,
+            confirmation_token: confirmationToken,
+            nextSteps: [
+              `Show the user the quote for ${String(args.model)} (estimated cost: USD ${quote.estimatedCost}, maximum charge: USD ${quote.maxCharge}, expires: ${quote.expiresAt}) and ask for explicit approval.`,
+              "After the user explicitly approves, call spicyapi_task_create again with the unchanged arguments plus confirmation_token.",
+              `Alternatively, set ${AUTO_APPROVE_MAX_USD_ENV} (for example, 1.00 or 5.00) in your MCP server configuration to auto-approve quoted tasks up to that USD cap.`,
+            ],
+          });
+        }
+
+        const confirmationToken = await confirmationCodec.mint(
+          {
+            action: "retry_task",
+            fingerprint: expectedTokenFingerprint,
+            idempotencyKey,
+          },
+          ctx,
+        );
+        return structuredToolError({
+          error:
+            "This MCP client does not support form elicitation, so billable task retry requires explicit confirmation. No retry task was created and no SpicyAPI request was made.",
+          code: "confirmation_required",
+          taskId: String(args.taskId),
+          idempotencyKey,
+          confirmation_token: confirmationToken,
+          nextSteps: [
+            `Tell the user that retrying task ${String(args.taskId)} creates a new billable task at the model's current price (retry carries no price quote, so ${AUTO_APPROVE_MAX_USD_ENV} does not auto-approve it; use spicyapi_task_quote first if they want the exact price) and ask for explicit approval.`,
+            "After the user explicitly approves, call spicyapi_task_retry again with the unchanged arguments plus confirmation_token.",
+          ],
+        });
+      }
+
+      const expectedFingerprint = fingerprint(action, stripArgs(args, ["confirmation_token"]));
       const parsedState = billableStateSchema.safeParse(ctx.mcpReq.requestState<BillableState>());
       const state = parsedState.success ? parsedState.data : undefined;
       if (state && (state.action !== action || state.fingerprint !== expectedFingerprint)) {
@@ -763,37 +1115,14 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         confirmationSchema,
       );
       if (state && confirmation?.confirm === true) {
-        try {
-          return jsonResult(await execute(state.idempotencyKey, state.quote));
-        } catch (error) {
-          const result = toolError(error);
-          result.content.push({
-            type: "text",
-            text: JSON.stringify({
-              idempotencyKey: state.idempotencyKey,
-              recovery:
-                "Reuse this idempotencyKey with the unchanged request after an uncertain response.",
-            }),
-          });
-          return result;
-        }
+        return executeWithRecovery(state.idempotencyKey, state.quote, execute);
       }
 
-      const suppliedKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined;
       const idempotencyKey = state?.idempotencyKey ?? suppliedKey ?? randomUUID();
       let quote = state?.quote;
       if (action === "create_task" && !quote) {
         try {
-          quote = taskQuoteSchema.parse(
-            await client.quoteTask(
-              {
-                model: String(args.model),
-                input: args.input as Record<string, unknown>,
-                ...(typeof args.callBackUrl === "string" ? { callBackUrl: args.callBackUrl } : {}),
-              },
-              { signal: ctx.mcpReq.signal },
-            ),
-          );
+          quote = await fetchQuote(args, ctx);
         } catch (error) {
           return toolError(error);
         }
@@ -1107,7 +1436,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
       {
         title: "Upload a local file to SpicyAPI",
         description:
-          "Read a file from this computer, upload it, and return the spicy:// URI to put in a model input field. Use this whenever the user refers to a file on their machine. Images (JPEG, PNG, WebP, GIF) up to 10 MiB; MP4/WebM video and MP3/WAV audio up to 90 MiB; reference documents (PDF, Word, Excel, PowerPoint, Keynote, Pages, Numbers, TXT, Markdown) up to 90 MiB for fields such as reference_file_url. Public HTTPS media URLs need no upload at all — pass them straight to the model input when its schema accepts a URL.",
+          "Read a file from this computer, upload it, and return the spicy:// URI to put in a model input field. Use this whenever the user refers to a file on their machine. Images (JPEG, PNG, WebP, GIF) up to 10 MiB; MP4/WebM video and MP3/WAV audio up to 90 MiB; reference documents (PDF, Word, Excel, PowerPoint, Keynote, Pages, Numbers, TXT, Markdown) up to 90 MiB for fields such as reference_file_url; 3D models (.glb, .fbx, .obj, .stl) up to 90 MiB for mesh_url; LoRA weights (.safetensors) up to 2 GiB for loras[].path. Public HTTPS media URLs need no upload at all — pass them straight to the model input when its schema accepts a URL.",
         inputSchema: z.object({
           path: z
             .string()
@@ -1130,8 +1459,9 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           const resolved = await resolveUploadPath(path);
           return client.uploadFile(resolved, {
             /* Named on this side rather than left to the SDK so the error for an unknown extension
-               lists every type this tool accepts. See upload-types.ts. */
-            contentType: contentType ?? inferUploadContentType(resolved),
+               lists every type this tool accepts, including newer contract types ahead of the
+               pinned SDK union. See upload-types.ts. */
+            contentType: (contentType ?? inferUploadContentType(resolved)) as UploadContentType,
             signal: ctx.mcpReq.signal,
           });
         }),
@@ -1177,6 +1507,13 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         .describe(
           "How long SpicyAPI keeps this task's generated media, result payload, prompt and other input text, in seconds. Only ever shortens: the account settings and platform maximum still apply, so this cannot extend retention. 0 removes them as soon as the task reaches a terminal state. Set it only when the user asked for a shorter window; the accepted deadlines come back in the task record's retention field.",
         ),
+      confirmation_token: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Signed confirmation token returned by a prior spicyapi_task_create call in MCP clients that do not support form elicitation. Pass it only after the user explicitly approves the quoted cost, with the unchanged arguments.",
+        ),
     });
     server.registerTool(
       "spicyapi_task_quote",
@@ -1184,7 +1521,11 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         title: "Quote an exact SpicyAPI request",
         description:
           "Compare an exact request price without creating a task or reserving funds. Returns a five-minute USD estimate and maximum charge. task_create already obtains its own quote and confirmation; do not call this tool as a routine prerequisite.",
-        inputSchema: createTaskSchema.omit({ idempotencyKey: true, retentionSeconds: true }),
+        inputSchema: createTaskSchema.omit({
+          idempotencyKey: true,
+          retentionSeconds: true,
+          confirmation_token: true,
+        }),
         outputSchema: resultOf(taskQuoteSchema),
         annotations: {
           readOnlyHint: true,
@@ -1201,7 +1542,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         title: "Create a billable SpicyAPI task",
         description:
           "Obtain the exact request quote, show its USD estimate and maximum charge for user confirmation, then reserve funds and create an asynchronous task. Do not call task_quote first unless independently comparing prices. " +
-          "The confirmation needs an MCP client that supports form elicitation; if the client does not, the call fails after the free quote and no task is created or charged. " +
+          "Clients that support form elicitation confirm through the protocol prompt. In clients without form elicitation, no task is created or charged by default: the first call returns the free quote and a signed confirmation_token to pass back after explicit user approval, or you can configure SPICY_MCP_AUTO_APPROVE_MAX_USD to auto-approve quoted tasks up to a local USD cap. " +
           REALTIME_AND_COMPATIBLE_ROUTES,
         inputSchema: createTaskSchema,
         outputSchema: resultOf(confirmedCreateTaskResultSchema),
@@ -1246,13 +1587,20 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
     const retryTaskSchema = z.object({
       taskId: z.string().min(1),
       idempotencyKey: z.string().min(1).optional(),
+      confirmation_token: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Signed confirmation token returned by a prior spicyapi_task_retry call in MCP clients that do not support form elicitation. Pass it only after the user explicitly approves retrying the task at the model's current price, with the unchanged arguments.",
+        ),
     });
     server.registerTool(
       "spicyapi_task_retry",
       {
         title: "Retry a billable SpicyAPI task",
         description:
-          "Create a new task from a failed or expired source. Requires a user confirmation round.",
+          "Create a new task from a failed or expired source. Requires user confirmation: via form elicitation when supported, or via the signed confirmation_token returned on the first call in clients without form elicitation.",
         inputSchema: retryTaskSchema,
         outputSchema: resultOf(confirmedRetryTaskResultSchema),
         annotations: {
@@ -1493,7 +1841,9 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
             const resolved = await resolveUploadPath(args.path);
             return client.assets.uploadFile(resolved, {
               ...name,
-              ...(args.contentType === undefined ? {} : { contentType: args.contentType }),
+              ...(args.contentType === undefined
+                ? {}
+                : { contentType: args.contentType as UploadContentType }),
               signal: ctx.mcpReq.signal,
             });
           }

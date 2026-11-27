@@ -32,6 +32,10 @@ export const UPLOAD_CONTENT_TYPES = [
   "text/plain",
   "text/markdown",
   "application/octet-stream",
+  "model/gltf-binary",
+  "model/x-fbx",
+  "model/obj",
+  "model/stl",
 ] as const;
 
 export type McpUploadContentType = (typeof UPLOAD_CONTENT_TYPES)[number];
@@ -61,6 +65,11 @@ const CONTENT_TYPES_BY_EXTENSION: Readonly<Record<string, McpUploadContentType>>
   // LoRA weights for `loras[].path`: a .safetensors file of up to 2 GiB.
   ".safetensors": "application/octet-stream",
   ".markdown": "text/markdown",
+  // 3D models for retexture, rig, animate and convert endpoints (`mesh_url`), up to 90 MiB.
+  ".glb": "model/gltf-binary",
+  ".fbx": "model/x-fbx",
+  ".obj": "model/obj",
+  ".stl": "model/stl",
 };
 
 /** Every extension the tool recognises, without the dot, in table order. */
