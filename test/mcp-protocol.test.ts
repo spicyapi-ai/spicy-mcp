@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, InMemoryTransport } from "@modelcontextprotocol/server";
-import { SpicyClient } from "@spicyapi/sdk";
+import { SpicyClient, SpicyWaitTimeoutError } from "@spicyapi/sdk";
 
 import {
   createSpicyMcpFactory,
@@ -2077,5 +2077,379 @@ void test("auto-approve cap never bypasses elicitation on elicitation-capable cl
     assert.equal(apiCalls, 0);
   } finally {
     await noElicit.close();
+  }
+});
+
+void test("tasks_list and task_quote tolerate server-added fields without -32602 outputSchema errors", async () => {
+  const connection = await connectNoElicitation({
+    client: apiClient((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/v1/jobs?")) {
+        return Promise.resolve(
+          Response.json({
+            code: 200,
+            msg: "success",
+            request_id: "req_list_extra",
+            data: {
+              items: [
+                {
+                  taskId: "job_failed_1",
+                  model: "google/nano-banana-3/text-to-image",
+                  state: "failed",
+                  cost: "0",
+                  settled: true,
+                  createdAt: "2026-12-28T00:00:00Z",
+                  deadlineAt: "2026-12-28T00:05:00Z",
+                  completedAt: "2026-12-28T00:00:10Z",
+                  errorCode: "provider_error",
+                  funding: { prepaid: "0", bonus: "0", credit: "0" },
+                  futureItemField: "kept",
+                },
+              ],
+              hasMore: false,
+              futurePageField: 42,
+            },
+          }),
+        );
+      }
+      if (url.endsWith("/api/v1/jobs/quote")) {
+        return Promise.resolve(
+          Response.json({
+            code: 200,
+            msg: "success",
+            request_id: "req_quote_extra",
+            data: {
+              quoteId: "quote_econ",
+              model: "google/nano-banana-3/text-to-image",
+              estimatedCost: "0.08",
+              maxCharge: "0.08",
+              expectedCharge: "0.04",
+              billingRoutes: [{ name: "economy", charge: "0.04" }],
+              currency: "USD",
+              quantity: "1",
+              unit: "per_image",
+              expiresAt: "2026-12-28T00:05:00Z",
+              futureQuoteField: true,
+            },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`unexpected URL: ${url}`));
+    }),
+    stateSecret: "0123456789abcdef0123456789abcdef",
+  });
+  try {
+    const listRes = await connection.client.callTool({
+      name: "spicyapi_tasks_list",
+      arguments: { limit: 5 },
+    });
+    assert.equal(listRes.isError, undefined);
+    const listData = (
+      listRes.structuredContent as {
+        result: {
+          items: Array<Record<string, unknown>>;
+          futurePageField?: number;
+        };
+      }
+    ).result;
+    assert.equal(listData.items[0]?.errorCode, "provider_error");
+    assert.deepEqual(listData.items[0]?.funding, { prepaid: "0", bonus: "0", credit: "0" });
+    assert.equal(listData.items[0]?.futureItemField, "kept");
+    assert.equal(listData.futurePageField, 42);
+
+    const quoteRes = await connection.client.callTool({
+      name: "spicyapi_task_quote",
+      arguments: {
+        model: "google/nano-banana-3/text-to-image",
+        input: { prompt: "a cat" },
+      },
+    });
+    assert.equal(quoteRes.isError, undefined);
+    const quoteData = (quoteRes.structuredContent as { result: Record<string, unknown> }).result;
+    assert.equal(quoteData.expectedCharge, "0.04");
+    assert.deepEqual(quoteData.billingRoutes, [{ name: "economy", charge: "0.04" }]);
+    assert.equal(quoteData.futureQuoteField, true);
+
+    // task_create's internal fetchQuote must also preserve expectedCharge and billingRoutes.
+    const createRes = await connection.client.callTool({
+      name: "spicyapi_task_create",
+      arguments: {
+        model: "google/nano-banana-3/text-to-image",
+        input: { prompt: "a cat" },
+      },
+    });
+    assert.equal(createRes.isError, true);
+    const createPayload = parseErrorJson(createRes);
+    const embeddedQuote = createPayload.quote as Record<string, unknown>;
+    assert.equal(embeddedQuote.expectedCharge, "0.04");
+    assert.deepEqual(embeddedQuote.billingRoutes, [{ name: "economy", charge: "0.04" }]);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("models_list caps results with default limit 20, sets truncated/hint, and emits compact JSON", async () => {
+  const allModels = Array.from({ length: 50 }, (_, index) => ({
+    model: `provider/model-${index}/text-to-image`,
+    family: `provider/model-${index}`,
+    displayName: `Model ${index}`,
+    provider: "provider",
+    modality: "image",
+    tasks: ["text-to-image"],
+    async: true,
+    mature: false,
+    policyTier: "unrestricted",
+    taskTimeoutSeconds: 300,
+    enabled: true,
+    available: true,
+    quantityField: "num_images",
+    pricing: [{ variant: "default", unit: "per_image", price: "0.05", currency: "USD" }],
+    version: "1",
+    availability: "available",
+    badges: [],
+    relatedModels: [],
+    updatedAt: "2026-12-28T00:00:00Z",
+  }));
+
+  const connection = await connectNoElicitation({
+    client: apiClient((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/v1/models")) {
+        return Promise.resolve(
+          Response.json({
+            code: 200,
+            msg: "success",
+            request_id: "req_models",
+            data: { total: allModels.length, items: allModels },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`unexpected URL: ${url}`));
+    }),
+    stateSecret: "0123456789abcdef0123456789abcdef",
+  });
+  try {
+    const tools = await connection.client.listTools();
+    const modelsTool = tools.tools.find((t) => t.name === "spicyapi_models_list");
+    const props = (
+      modelsTool?.inputSchema as {
+        properties?: Record<string, { default?: unknown; description?: string }>;
+      }
+    )?.properties;
+    assert.equal(props?.limit?.default, 20);
+    assert.ok(props?.provider?.description);
+    assert.ok(props?.task?.description);
+    assert.ok(props?.search?.description);
+
+    // Default limit truncates 50 -> 20 and uses compact JSON.
+    const defaultRes = await connection.client.callTool({
+      name: "spicyapi_models_list",
+      arguments: {},
+    });
+    assert.equal(defaultRes.isError, undefined);
+    const textContent = defaultRes.content[0];
+    assert.equal(textContent?.type, "text");
+    if (textContent?.type === "text") {
+      assert.equal(textContent.text.includes("\n  "), false, "jsonResult must be compact JSON");
+    }
+    const defaultData = (
+      defaultRes.structuredContent as {
+        result: { total: number; items: unknown[]; truncated?: boolean; hint?: string };
+      }
+    ).result;
+    assert.equal(defaultData.total, 50);
+    assert.equal(defaultData.items.length, 20);
+    assert.equal(defaultData.truncated, true);
+    assert.match(defaultData.hint ?? "", /Showing 20 of 50/);
+
+    // Explicit smaller limit.
+    const smallRes = await connection.client.callTool({
+      name: "spicyapi_models_list",
+      arguments: { limit: 5 },
+    });
+    const smallData = (
+      smallRes.structuredContent as {
+        result: { items: unknown[]; truncated?: boolean };
+      }
+    ).result;
+    assert.equal(smallData.items.length, 5);
+    assert.equal(smallData.truncated, true);
+
+    // Limit >= total returns all without truncated flag.
+    const fullRes = await connection.client.callTool({
+      name: "spicyapi_models_list",
+      arguments: { limit: 100 },
+    });
+    const fullData = (
+      fullRes.structuredContent as {
+        result: { items: unknown[]; truncated?: boolean };
+      }
+    ).result;
+    assert.equal(fullData.items.length, 50);
+    assert.equal(fullData.truncated, undefined);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("task_wait defaults timeoutSeconds to 45 and returns a structured wait_timeout recovery hint", async () => {
+  const client = apiClient(() => Promise.reject(new Error("fetch unused")));
+  client.waitForTask = (taskId, opts) =>
+    Promise.reject(
+      new SpicyWaitTimeoutError(taskId, opts?.timeoutMs ?? 45_000, {
+        taskId,
+        model: "provider/video",
+        state: "running",
+        cost: "0.50",
+        settled: false,
+        createdAt: "2026-12-28T00:00:00Z",
+      }),
+    );
+
+  const connection = await connectNoElicitation({
+    client,
+    stateSecret: "0123456789abcdef0123456789abcdef",
+  });
+  try {
+    const tools = await connection.client.listTools();
+    const waitTool = tools.tools.find((t) => t.name === "spicyapi_task_wait");
+    const timeoutProp = (
+      waitTool?.inputSchema as {
+        properties?: { timeoutSeconds?: { default?: number; description?: string } };
+      }
+    )?.properties?.timeoutSeconds;
+    assert.equal(timeoutProp?.default, 45);
+    assert.match(timeoutProp?.description ?? "", /never create a new task/i);
+
+    const result = await connection.client.callTool({
+      name: "spicyapi_task_wait",
+      arguments: { taskId: "job_slow_video" },
+    });
+    assert.equal(result.isError, true);
+    const payload = parseErrorJson(result);
+    assert.equal(payload.code, "wait_timeout");
+    assert.equal(payload.taskId, "job_slow_video");
+    assert.equal(payload.state, "running");
+    assert.equal(payload.waitedSeconds, 45);
+    assert.match(String(payload.error), /was not canceled/i);
+    assert.match(String(payload.error), /never create a new task/i);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("accepting the confirmation dialog with confirm=false declines on the first round without looping to maxRounds", async () => {
+  let quoteCalls = 0;
+  let createCalls = 0;
+  let retryCalls = 0;
+  let purgeCalls = 0;
+  let elicitRounds = 0;
+  let seenSchema: Record<string, unknown> | undefined;
+
+  const handler = createMcpHandler(
+    createSpicyMcpFactory({
+      client: apiClient((input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/jobs/quote")) {
+          quoteCalls += 1;
+          return Promise.resolve(
+            Response.json({
+              code: 200,
+              msg: "success",
+              request_id: "req_q",
+              data: {
+                quoteId: "quote_unticked",
+                model: "provider/model",
+                estimatedCost: "0.10",
+                maxCharge: "0.10",
+                currency: "USD",
+                quantity: "1",
+                unit: "per_request",
+                expiresAt: "2026-12-28T00:05:00Z",
+              },
+            }),
+          );
+        }
+        if (url.endsWith("/jobs/createTask")) createCalls += 1;
+        if (url.endsWith("/jobs/retry")) retryCalls += 1;
+        if (url.endsWith("/purge")) purgeCalls += 1;
+        return Promise.reject(new Error(`unexpected mutating call: ${url}`));
+      }),
+      stateSecret: "0123456789abcdef0123456789abcdef",
+    }),
+    { legacy: "stateless", responseMode: "auto" },
+  );
+  const client = new Client(
+    { name: "spicy-devkit-unticked-test", version: "1.0.0" },
+    {
+      capabilities: { elicitation: {} },
+      versionNegotiation: { mode: { pin: "2026-07-28" } },
+      inputRequired: { autoFulfill: true, maxRounds: 3 },
+    },
+  );
+  client.setRequestHandler("elicitation/create", (request) => {
+    elicitRounds += 1;
+    if (request.params.mode === "form") {
+      seenSchema = request.params.requestedSchema as Record<string, unknown>;
+    }
+    return { action: "accept", content: { confirm: false } };
+  });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL("http://spicy-mcp.test/mcp"), {
+      fetch: (url, init) => handler.fetch(new Request(url, init)),
+    }),
+  );
+
+  try {
+    const createRes = await client.callTool({
+      name: "spicyapi_task_create",
+      arguments: { model: "provider/model", input: { prompt: "unticked" } },
+    });
+    assert.equal(elicitRounds, 1, "must prompt only once when confirm is unticked");
+    assert.equal(createRes.isError, true);
+    assert.equal(quoteCalls, 1);
+    assert.equal(createCalls, 0);
+    assert.match(
+      createRes.content[0]?.type === "text" ? createRes.content[0].text : "",
+      /operation declined; no task was created/,
+    );
+    const confirmProp = (
+      seenSchema?.properties as
+        | { confirm?: { default?: boolean; title?: string; description?: string } }
+        | undefined
+    )?.confirm;
+    assert.equal(confirmProp?.default, false);
+    assert.equal(confirmProp?.title, "Yes, go ahead");
+    assert.match(confirmProp?.description ?? "", /Tick to approve/);
+
+    elicitRounds = 0;
+    const retryRes = await client.callTool({
+      name: "spicyapi_task_retry",
+      arguments: { taskId: "job_1" },
+    });
+    assert.equal(elicitRounds, 1);
+    assert.equal(retryRes.isError, true);
+    assert.equal(retryCalls, 0);
+    assert.match(
+      retryRes.content[0]?.type === "text" ? retryRes.content[0].text : "",
+      /operation declined; no retry task was created/,
+    );
+
+    elicitRounds = 0;
+    const purgeRes = await client.callTool({
+      name: "spicyapi_task_purge",
+      arguments: { taskId: "job_1" },
+    });
+    assert.equal(elicitRounds, 1);
+    assert.equal(purgeRes.isError, true);
+    assert.equal(purgeCalls, 0);
+    assert.match(
+      purgeRes.content[0]?.type === "text" ? purgeRes.content[0].text : "",
+      /operation declined; nothing was destroyed/,
+    );
+  } finally {
+    await client.close();
+    await handler.close();
   }
 });

@@ -24,6 +24,7 @@ import {
   searchDocumentation,
   SpicyApiError,
   SpicyClient,
+  SpicyWaitTimeoutError,
   type SpicyClientOptions,
   type UploadContentType,
 } from "@spicyapi/sdk";
@@ -40,7 +41,12 @@ const MAX_AUTO_APPROVE_DECIMALS = 9;
 const NON_NEGATIVE_USD_DECIMAL = /^[0-9]+(?:\.[0-9]+)?$/;
 
 const emptySchema = z.object({});
-const confirmationSchema = z.object({ confirm: z.boolean() });
+const confirmationSchema = z.object({
+  confirm: z.boolean().default(false).meta({
+    title: "Yes, go ahead",
+    description: "Tick to approve. Leave unticked to cancel.",
+  }),
+});
 const unknownObjectSchema = z.record(z.string(), z.unknown());
 const usdStringSchema = z.string().regex(/^-?[0-9]+(?:\.[0-9]+)?$/);
 const taskStateSchema = z.enum(["queued", "running", "succeeded", "failed", "canceled", "expired"]);
@@ -149,33 +155,48 @@ const apiModelSchema = z
   })
   .passthrough();
 const modelListSchema = z
-  .object({ total: z.number().int().nonnegative(), items: z.array(apiModelSchema) })
+  .object({
+    total: z.number().int().nonnegative(),
+    items: z.array(apiModelSchema),
+    truncated: z
+      .boolean()
+      .optional()
+      .describe(
+        "True when more models matched than `limit`; narrow with modality, task, provider, or search, or raise limit (up to 200).",
+      ),
+    hint: z.string().optional(),
+  })
   .passthrough();
 const balanceSchema = z
   .object({ available: usdStringSchema, held: usdStringSchema, total: usdStringSchema })
   .passthrough();
-const taskListSchema = z.object({
-  items: z.array(
-    z.object({
-      taskId: z.string(),
-      model: z.string(),
-      state: taskStateSchema,
-      cost: usdStringSchema,
-      settled: z.boolean(),
-      createdAt: z.string(),
-      deadlineAt: z.string(),
-      completedAt: z.string().optional(),
-      requestId: z
-        .string()
-        .optional()
-        .describe(
-          "X-Request-Id of the request that created the task; matches a synchronous text call to its charge.",
-        ),
-    }),
-  ),
-  hasMore: z.boolean(),
-  nextCursor: z.string().optional(),
-});
+const taskListSchema = z
+  .object({
+    items: z.array(
+      z
+        .object({
+          taskId: z.string(),
+          model: z.string(),
+          state: taskStateSchema,
+          cost: usdStringSchema,
+          settled: z.boolean(),
+          createdAt: z.string(),
+          deadlineAt: z.string(),
+          completedAt: z.string().optional(),
+          requestId: z
+            .string()
+            .optional()
+            .describe(
+              "X-Request-Id of the request that created the task; matches a synchronous text call to its charge.",
+            ),
+          errorCode: z.string().optional().describe("Present on failed tasks."),
+        })
+        .passthrough(),
+    ),
+    hasMore: z.boolean(),
+    nextCursor: z.string().optional(),
+  })
+  .passthrough();
 const usageCountsSchema = z.object({
   calls: z.number().int().nonnegative(),
   succeeded: z.number().int().nonnegative(),
@@ -353,16 +374,23 @@ function resultOf<T extends z.ZodType>(result: T): z.ZodObject<{ result: T }> {
   return z.object({ result });
 }
 
-const taskQuoteSchema = z.object({
-  quoteId: z.string(),
-  model: z.string(),
-  estimatedCost: usdStringSchema,
-  maxCharge: usdStringSchema,
-  currency: z.literal("USD"),
-  quantity: z.string(),
-  unit: z.string(),
-  expiresAt: z.string(),
-});
+const taskQuoteSchema = z
+  .object({
+    quoteId: z.string(),
+    model: z.string(),
+    estimatedCost: usdStringSchema,
+    maxCharge: usdStringSchema,
+    currency: z.literal("USD"),
+    quantity: z.string(),
+    unit: z.string(),
+    expiresAt: z.string(),
+    expectedCharge: usdStringSchema
+      .optional()
+      .describe(
+        "Charge when the lower-price route serves the request; maxCharge stays the ceiling.",
+      ),
+  })
+  .passthrough();
 
 /* The asset shapes below use open strings for kind and source on purpose: an output schema that
    pins an enum makes the MCP SDK reject the whole result the day the server adds a value, and a
@@ -540,7 +568,7 @@ export interface SpicyMcpFactoryOptions {
 
 function jsonResult(value: unknown): CallToolResult {
   return {
-    content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(value) }],
     structuredContent: { result: value },
   };
 }
@@ -1117,6 +1145,9 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
       if (state && confirmation?.confirm === true) {
         return executeWithRecovery(state.idempotencyKey, state.quote, execute);
       }
+      if (state && response.kind === "elicit") {
+        return toolError(new Error(declinedMessage(action)));
+      }
 
       const idempotencyKey = state?.idempotencyKey ?? suppliedKey ?? randomUUID();
       let quote = state?.quote;
@@ -1205,9 +1236,31 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           REALTIME_AND_COMPATIBLE_ROUTES,
         inputSchema: z.object({
           modality: z.enum(["image", "video", "audio", "text"]).optional(),
-          provider: z.string().optional(),
-          task: z.string().optional(),
-          search: z.string().optional(),
+          provider: z
+            .string()
+            .optional()
+            .describe("Exact provider slug, for example google, openai, kling, or bytedance."),
+          task: z
+            .string()
+            .optional()
+            .describe(
+              "Task slug, for example text-to-image, image-to-video, text-to-video, or text-to-speech.",
+            ),
+          search: z
+            .string()
+            .optional()
+            .describe(
+              "Short substring matched against model id or display name; keep it brief and put the task type in `task`.",
+            ),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(200)
+            .default(20)
+            .describe(
+              "Maximum number of models to return (default 20, max 200). Narrow with modality, task, provider, or search when truncated.",
+            ),
           includeSchema: z.boolean().default(false),
           includeExamples: z.boolean().default(false),
         }),
@@ -1219,10 +1272,19 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           openWorldHint: true,
         },
       },
-      async (args, ctx) =>
+      async ({ limit, ...args }, ctx) =>
         safely(async () => {
           const list = await client.listModels({ ...args, signal: ctx.mcpReq.signal });
-          return { ...list, items: list.items.map(withPlainInputSchema) };
+          const plainItems = list.items.map(withPlainInputSchema);
+          if (plainItems.length > limit) {
+            return {
+              ...list,
+              items: plainItems.slice(0, limit),
+              truncated: true,
+              hint: `Showing ${limit} of ${list.total} matching models. Narrow results with modality, task, provider, or search, or raise limit (up to 200).`,
+            };
+          }
+          return { ...list, items: plainItems };
         }),
     );
 
@@ -1390,7 +1452,15 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
             .describe(
               "Fixed polling interval in seconds. Omit to use adaptive SDK backoff from about 2 to at most 10 seconds.",
             ),
-          timeoutSeconds: z.number().int().min(1).max(300).default(60),
+          timeoutSeconds: z
+            .number()
+            .int()
+            .min(1)
+            .max(300)
+            .default(45)
+            .describe(
+              "Seconds to wait in this call. Keep it under your client's request timeout, often 60. If the task is still running, call again with the same taskId; never create a new task.",
+            ),
         }),
         outputSchema: resultOf(taskRecordSchema),
         annotations: {
@@ -1400,16 +1470,29 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           openWorldHint: true,
         },
       },
-      async ({ taskId, intervalSeconds, timeoutSeconds }, ctx) =>
-        safely(async () =>
-          compactEmbeddings(
-            await client.waitForTask(taskId, {
-              ...(intervalSeconds === undefined ? {} : { intervalMs: intervalSeconds * 1_000 }),
-              timeoutMs: timeoutSeconds * 1_000,
-              signal: ctx.mcpReq.signal,
-            }),
-          ),
-        ),
+      async ({ taskId, intervalSeconds, timeoutSeconds }, ctx) => {
+        try {
+          const task = await client.waitForTask(taskId, {
+            ...(intervalSeconds === undefined ? {} : { intervalMs: intervalSeconds * 1_000 }),
+            timeoutMs: timeoutSeconds * 1_000,
+            signal: ctx.mcpReq.signal,
+          });
+          return jsonResult(compactEmbeddings(task));
+        } catch (error) {
+          if (error instanceof SpicyWaitTimeoutError) {
+            return structuredToolError({
+              code: "wait_timeout",
+              taskId,
+              state: error.lastTask?.state ?? "running",
+              waitedSeconds: timeoutSeconds,
+              error:
+                `Task ${taskId} is still ${error.lastTask?.state ?? "in progress"} after waiting ${timeoutSeconds} seconds. ` +
+                "The task was not canceled; call spicyapi_task_wait again with the same taskId to continue waiting, and never create a new task.",
+            });
+          }
+          return toolError(error);
+        }
+      },
     );
 
     /* Local file upload. This is the only complete upload entry point on the MCP side.
