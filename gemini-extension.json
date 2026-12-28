@@ -1,0 +1,18 @@
+{
+  "name": "spicyapi",
+  "version": "0.6.2",
+  "description": "SpicyAPI MCP server for browsing 200+ image, video, audio, and chat models with upfront USD quotes before paid runs.",
+  "mcpServers": {
+    "spicyapi": {
+      "command": "npx",
+      "args": [
+        "--yes",
+        "--package=@spicyapi/mcp",
+        "spicyapi-mcp"
+      ],
+      "env": {
+        "SPICY_API_KEY": "${SPICY_API_KEY}"
+      }
+    }
+  }
+}
