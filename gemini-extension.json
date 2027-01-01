@@ -1,6 +1,6 @@
 {
   "name": "spicyapi",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "SpicyAPI MCP server for browsing 200+ image, video, audio, and chat models with upfront USD quotes before paid runs.",
   "mcpServers": {
     "spicyapi": {

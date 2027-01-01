@@ -1,6 +1,6 @@
 # @spicyapi/mcp
 
-## Unreleased (2026-11-27)
+## 0.7.0
 
 ### Minor Changes
 
@@ -16,6 +16,11 @@
   (`model/gltf-binary`), `.fbx` (`model/x-fbx`), `.obj` (`model/obj`), and `.stl` (`model/stl`), up
   to 90 MiB, for `mesh_url` inputs, and sync README and contract documentation with the updated
   public API.
+- Add Gemini CLI extension manifest (`gemini-extension.json`).
+
+### Patch Changes
+
+- Apply schema passthrough, model list cap, wait timeout, and confirmation decline fixes.
 
 ## 0.6.2
 
