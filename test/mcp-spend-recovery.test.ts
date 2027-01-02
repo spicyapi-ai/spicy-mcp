@@ -783,6 +783,27 @@ void test("a key in use elsewhere leads back to the earlier API key before a new
   assert.match(recovery, /new idempotencyKey only once it is clear/);
 });
 
+void test("a task that cannot be retried is not explained as an idempotency key in use", async (t) => {
+  const api = new FakeApi();
+  const call = await connect(t, api, { onPrompt: () => undefined });
+  const retry = { taskId: "job_running" };
+  api.faults.retry.push({ instead: () => refusal(409, 409) });
+  const refused = json(texts(await call("spicyapi_task_retry", retry))[1]);
+  assert.equal(refused.outcomeUnknown, undefined);
+  assert.match(String(refused.recovery), /^This call created nothing\. .* has not finished/);
+  assert.doesNotMatch(String(refused.recovery), /API key|already used/);
+
+  // An earlier retry that got no answer stays within reach, whatever this refusal was about.
+  api.faults.retry.push({ after: lost }, { instead: () => refusal(409, 409) });
+  const first = json(texts(await call("spicyapi_task_retry", retry))[1]);
+  const second = json(texts(await call("spicyapi_task_retry", retry))[1]);
+  assert.equal(second.outcomeUnknown, true);
+  assert.equal(second.idempotencyKey, first.idempotencyKey);
+  assert.match(String(second.recovery), /may already exist and be billed\. Look for it/);
+  assert.equal(task(await call("spicyapi_task_retry", retry)).taskId, "job_1");
+  assert.equal(api.creates, 1);
+});
+
 void test("a JSON error from a gateway is not taken for a refusal by SpicyAPI", async (t) => {
   for (const body of [
     { code: 403, message: "Forbidden" },

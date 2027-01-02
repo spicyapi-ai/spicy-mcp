@@ -207,9 +207,15 @@ export function submissionOutcomeUnknown(error: unknown): boolean | undefined {
 
 /**
  * What to do about a failed create or retry, in terms of tool calls. `earlierUnknown`: a call before
- * this one, under the same key, may have created the task.
+ * this one, under the same key, may have created the task. `retryTool`: a 409 without Retry-After
+ * is then about the task to be retried, which has to be finished, failed and settled, not about the
+ * key.
  */
-export function submissionRecovery(error: unknown, earlierUnknown = false): string {
+export function submissionRecovery(
+  error: unknown,
+  earlierUnknown = false,
+  retryTool = false,
+): string {
   const taskId = createdTaskId(error);
   if (taskId !== undefined) {
     return `Task ${taskId} was created and is billed normally. Follow it with spicyapi_task_wait or spicyapi_task_get; never create it again.`;
@@ -218,7 +224,7 @@ export function submissionRecovery(error: unknown, earlierUnknown = false): stri
   if (isStillProcessing(error)) {
     return `An earlier call with this idempotencyKey is still being processed, and its task may exist in a moment. Wait ${String(Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)))} seconds, then call this tool again with this idempotencyKey and unchanged arguments: SpicyAPI then returns that task. Never use a new idempotencyKey for it, which would create and bill a second one.`;
   }
-  if (keyIsTaken(error)) {
+  if (keyIsTaken(error) && !retryTool) {
     return "This call created nothing: the idempotencyKey was already used, for different arguments or with another API key, and that earlier request may have created a billed task. If SPICY_API_KEY was changed since then, spicyapi_tasks_list does not show that task, because it lists only the tasks of the current key: switch back to the earlier API key and repeat the call unchanged, or ask the user to look at https://spicyapi.ai/console/logs, which covers every key. If the arguments were different, look for the earlier task with spicyapi_tasks_list. Use a new idempotencyKey only once it is clear that no such task exists, or that the user wants one more.";
   }
   if (submissionOutcomeUnknown(error) === true) {
@@ -229,6 +235,12 @@ export function submissionRecovery(error: unknown, earlierUnknown = false): stri
     : "";
   if (code === 40901) {
     return `${earlier}The price moved or the quote expired. Call this tool again with this idempotencyKey and without confirmation_token to get a new quote and a new approval from the user.`;
+  }
+  if (keyIsTaken(error)) {
+    const first = earlierUnknown
+      ? `${earlier}Look for it with spicyapi_tasks_list first. `
+      : "This call created nothing. ";
+    return `${first}The message above says why this task cannot be retried. If it has not finished or settled yet, follow it with spicyapi_task_get and call this tool again with this idempotencyKey afterwards. If it succeeded or its input is no longer kept, a retry is not possible: use spicyapi_task_create if the user wants another paid task.`;
   }
   if (earlierUnknown) {
     return `${earlier}Once the cause of the refusal is resolved, call this tool again with this idempotencyKey and unchanged arguments: if the task exists, SpicyAPI returns it instead of creating a second one. Never use a new idempotencyKey for it. spicyapi_tasks_list also shows whether the task exists.`;

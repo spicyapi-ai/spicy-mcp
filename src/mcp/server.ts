@@ -1134,6 +1134,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
      * earlier call under the same key did stays open until the task or a conflict shows up.
      */
     async function submitPaidRequest(
+      action: BillableState["action"],
       paidRequest: string,
       idempotencyKey: string,
       execute: () => Promise<unknown>,
@@ -1168,7 +1169,8 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         });
       } catch (error) {
         const outcomeUnknown = submissionOutcomeUnknown(error);
-        const taken = keyIsTaken(error);
+        const retryTool = action === "retry_task";
+        const taken = keyIsTaken(error) && !retryTool;
         const settled = outcomeUnknown === false && !earlierUnknown && keyOrigin !== "caller";
         if (taken || settled) {
           unanswered.forget(paidRequest, idempotencyKey);
@@ -1184,7 +1186,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           ...(taskId === undefined ? {} : { taskId }),
           idempotencyKey,
           ...(mayExist && taskId === undefined ? { outcomeUnknown: true } : {}),
-          recovery: submissionRecovery(error, earlierUnknown),
+          recovery: submissionRecovery(error, earlierUnknown, retryTool),
         });
       } finally {
         unanswered.release(idempotencyKey);
@@ -1279,6 +1281,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         paidRequest === undefined
           ? executeWithRecovery(idempotencyKey, quote, execute, approval)
           : submitPaidRequest(
+              action,
               paidRequest,
               idempotencyKey,
               () => execute(idempotencyKey, quote),
