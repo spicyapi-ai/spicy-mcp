@@ -1,5 +1,26 @@
 # @spicyapi/mcp
 
+## Unreleased
+
+### Patch Changes
+
+- Repeating `spicyapi_task_create` or `spicyapi_task_retry` after a lost answer no longer pays
+  twice:
+  - Calling again with the same request and no `idempotencyKey`, after the client timed out or the
+    answer got lost, reuses the unresolved key. The result then carries a `notice`. Separate
+    intended runs of one request are still separate tasks.
+  - An expired `confirmation_token` names its `idempotencyKey` and asks for it in the next call;
+    following the old message created a second task. A token that cannot be read, as after a restart
+    without a fixed secret, asks for the key that was returned together with it.
+  - Errors add `outcomeUnknown` and `taskId` where they apply, and the recovery hint distinguishes a
+    task that may exist from a request that was refused. A `409` with `Retry-After` means that the
+    earlier call is still being processed: the hint is to wait and repeat it under the same key.
+- `spicyapi_task_get` and `spicyapi_task_wait` return the `taskId` with every error and say that the
+  task goes on.
+- API errors for a low balance (`40201`), a spending limit (`40202`), key, IP, region, age and email
+  restrictions (`403xx`) carry an `action` with what the user has to do. None of them is retried.
+- Describe the optional `errorReason` of failed tasks in the output schemas.
+
 ## 0.7.0
 
 ### Minor Changes

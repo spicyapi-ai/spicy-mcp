@@ -370,8 +370,32 @@ bypass that confirmation.**
 - **Recovery reuses the idempotency key.** The confirmation shows it, and a failure after
   confirmation returns it with a recovery hint. Calling `spicyapi_task_create` again with that
   `idempotencyKey` and the unchanged request returns the original task instead of a second charge.
+  See [After an error or a timeout](#after-an-error-or-a-timeout).
 - Failed and expired tasks are never charged; the hold is released automatically. A successful task
   settles on actual usage, capped at the accepted hold. Accepted tasks cannot be cancelled.
+
+### After an error or a timeout
+
+A create or retry whose answer got lost may have created a task, and that task is billed like any
+other. SpicyAPI remembers an idempotency key for 24 hours, so the same request sent again under the
+same key returns that task and costs nothing more. The server keeps the key in play for you:
+
+- **Every failed create or retry names its key.** The error carries a second text item with
+  `idempotencyKey`, `recovery` (what to do next), `outcomeUnknown: true` when the task may exist,
+  and `taskId` when it is known to exist.
+- **A call that the client abandoned is picked up again.** MCP clients stop waiting after a while
+  and drop the answer. When the same create or retry is called again without an `idempotencyKey`,
+  the server sends it under the unresolved one, and a `notice` in the result says that this is the
+  earlier task. Two identical calls made at once, or one after the other when the first one
+  succeeded, are still two tasks. This memory ends when the server process does; the key in the
+  error does not.
+- **An expired `confirmation_token` still names its key.** Repeat the call without the token and
+  with that `idempotencyKey` to get a new confirmation for the same request.
+- **Errors while reading a task never mean "create it again".** `spicyapi_task_get` and
+  `spicyapi_task_wait` return the `taskId` with the error.
+
+Use a new `idempotencyKey` only when you want one more paid task, or when the task under the old one
+has already failed.
 
 Call creation directly once the model input is ready. The separate `spicyapi_task_quote` tool is for
 independent price comparisons, not a prerequisite. Health and balance checks are optional
@@ -573,7 +597,12 @@ Loopback means only programs on the same computer can connect — not other devi
 | `SPICY_API_KEY is required for authenticated API operations`             | The key is not reaching the server: fix the `env` block, or re-add the server from a shell where the key is exported                                                                                                                                  |
 | `HTTPS_PROXY is set, but this request did not use it`                    | Update Node.js to 22.21+ or 24+, or add `NODE_USE_ENV_PROXY=1` to the `env` block; see [Behind a proxy](#behind-a-proxy)                                                                                                                              |
 | `401`                                                                    | Key mistyped, revoked or expired — create a new key                                                                                                                                                                                                   |
-| `40201` / `40202` / `40301`                                              | Top up; raise the key's cap or wait for the UTC reset; allow the model on the key                                                                                                                                                                     |
+| `40201`                                                                  | Balance too low: top up. Nothing was created; the same call then works                                                                                                                                                                                |
+| `40202`                                                                  | A spending limit of the key or workspace is reached: raise it or wait for the UTC reset. Topping up does not help                                                                                                                                     |
+| `40301`                                                                  | The key may not use this model: allow it on the key, or pick another model                                                                                                                                                                            |
+| `40302`                                                                  | The key's IP allowlist does not contain this computer's address: update the allowlist                                                                                                                                                                 |
+| `40303`                                                                  | SpicyAPI is not offered in the region the request came from                                                                                                                                                                                           |
+| `40309`                                                                  | Confirm on the website that the account owner is 18 or older                                                                                                                                                                                          |
 | `40310`                                                                  | Verify your account email: open the link we sent, or send a new one from the console                                                                                                                                                                  |
 | `40003`                                                                  | The uploaded bytes do not match their ticket; call `spicyapi_upload_file` again and use the new `spicy://` URI                                                                                                                                        |
 | `40004`                                                                  | No deployment can serve that exact combination of settings; change the parameter named in the message against the model's schema, do not just retry                                                                                                   |
@@ -583,6 +612,9 @@ Loopback means only programs on the same computer can connect — not other devi
 | `invalid_auto_approve_max_usd`                                           | `SPICY_MCP_AUTO_APPROVE_MAX_USD` is not a positive decimal USD amount up to `1000` (e.g. `1.00` or `5.00`); fix or unset it                                                                                                                           |
 | `did not declare the required capability`                                | The client lacks form elicitation support for a destructive tool (`spicyapi_task_purge` or `spicyapi_asset_delete`); nothing was destroyed. Use an elicitation-capable client or the CLI                                                              |
 | `confirmed request state does not match the current tool arguments`      | The request changed after the question was asked; start the creation again                                                                                                                                                                            |
+| `409` with `retryAfterSeconds`                                           | An earlier call with the same `idempotencyKey` is still being processed: wait, then repeat the call unchanged with the same key                                                                                                                       |
+| `409` without it                                                         | The `idempotencyKey` was used for a different request or with another API key; look for that task before you use a new one                                                                                                                            |
+| `429` / `42901`                                                          | Too many requests, or too many tasks at once: wait, then repeat the call with the same `idempotencyKey`                                                                                                                                               |
 | `40901`                                                                  | Quote expired or price changed; quote and confirm again                                                                                                                                                                                               |
 | `path must be absolute` / `no such file` / `may only read files under …` | Give the full path; check it exists; move the file under an allowed root                                                                                                                                                                              |
 | `cannot tell the file type from its extension; …`                        | Rename the file with a listed extension, or pass `contentType`                                                                                                                                                                                        |
