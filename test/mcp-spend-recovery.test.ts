@@ -790,17 +790,24 @@ void test("a JSON error from a gateway is not taken for a refusal by SpicyAPI", 
     { code: 403, msg: "", request_id: "req_1" },
     { code: 409, message: "Conflict" },
   ]) {
-    const label = JSON.stringify(body);
-    const api = new FakeApi();
-    const call = await connect(t, api, autoApprove);
-    // The request went through; only its answer was replaced on the way back.
-    api.faults.create.push({ after: () => Response.json(body, { status: body.code }) });
-    const failed = await call("spicyapi_task_create", create);
-    assert.equal(json(texts(failed)[1]).outcomeUnknown, true, label);
-    assert.match(String(json(texts(failed)[0]).action), /did not come from SpicyAPI itself/, label);
-    assert.doesNotMatch(texts(failed).join(), /lacks the permission|already used/, label);
-    assert.equal(task(await call("spicyapi_task_create", create)).taskId, "job_1", label);
-    assert.equal(api.creates, 1, label);
+    for (const newerSdk of [false, true]) {
+      const label = JSON.stringify({ newerSdk, body });
+      const api = new FakeApi();
+      const client = newerSdk ? new NewerSdkClient(api.clientOptions()) : api.client();
+      const call = await connect(t, api, { ...autoApprove, client });
+      // The request went through; only its answer was replaced on the way back.
+      api.faults.create.push({ after: () => Response.json(body, { status: body.code }) });
+      const failed = await call("spicyapi_task_create", create);
+      assert.equal(json(texts(failed)[1]).outcomeUnknown, true, label);
+      assert.match(
+        String(json(texts(failed)[0]).action),
+        /did not come from SpicyAPI itself/,
+        label,
+      );
+      assert.doesNotMatch(texts(failed).join(), /lacks the permission|already used/, label);
+      assert.equal(task(await call("spicyapi_task_create", create)).taskId, "job_1", label);
+      assert.equal(api.creates, 1, label);
+    }
   }
 });
 

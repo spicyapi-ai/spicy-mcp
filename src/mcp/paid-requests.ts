@@ -193,10 +193,12 @@ function isRefusal(error: unknown): boolean {
 
 /**
  * Whether a failed submission may have created a task: true, false, or undefined when only the last
- * of several attempts is known to have been refused. An SDK that saw every attempt says so itself.
+ * of several attempts is known to have been refused. An SDK that saw every attempt says so itself,
+ * but its "no" counts only for an answer SpicyAPI wrote.
  */
 export function submissionOutcomeUnknown(error: unknown): boolean | undefined {
   if (isStillProcessing(error)) return true;
+  if (error instanceof SpicyApiError && !isPlatformAnswer(error)) return true;
   const reported = errorField(error, "outcomeUnknown");
   if (typeof reported === "boolean") return reported;
   if (error instanceof TypeError) return false;
