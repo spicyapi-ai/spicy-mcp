@@ -31,12 +31,15 @@ import {
 
 import {
   createdTaskId,
+  isPlatformAnswer,
   keyIsTaken,
+  type LapsedKey,
   refusalAction,
   submissionOutcomeUnknown,
   submissionRecovery,
   UnansweredRequests,
   UnreadableTaskError,
+  withoutSdkAdvice,
 } from "./paid-requests.js";
 import { expandHomePath, splitUploadRoots } from "./upload-paths.js";
 import { inferUploadContentType, UPLOAD_CONTENT_TYPES } from "./upload-types.js";
@@ -546,11 +549,20 @@ const assetUsageSchema = z
   .passthrough();
 const assetDeletedSchema = z.object({ id: z.string(), deleted: z.literal(true) }).passthrough();
 
+/**
+ * Where the idempotency key of a confirmation came from, unless it was generated for it:
+ * `unanswered` is the key of an earlier call that may have created the task, `caller` was named in
+ * the tool call and may have been used before without this process knowing.
+ */
+const keyOriginSchema = z.enum(["unanswered", "caller"]);
+type KeyOrigin = z.infer<typeof keyOriginSchema>;
+
 const billableStateSchema = z.object({
   action: z.enum(["create_task", "retry_task", "purge_task", "delete_asset"]),
   fingerprint: z.string(),
   quote: taskQuoteSchema.optional(),
   idempotencyKey: z.string(),
+  keyOrigin: keyOriginSchema.optional(),
 });
 type BillableState = z.infer<typeof billableStateSchema>;
 
@@ -559,6 +571,7 @@ const confirmationTokenStateSchema = z.object({
   fingerprint: z.string(),
   idempotencyKey: z.string(),
   quote: taskQuoteSchema.optional(),
+  keyOrigin: keyOriginSchema.optional(),
   // Unix seconds. Absent on tokens of earlier releases, whose signature expires on time.
   expiresAt: z.number().optional(),
 });
@@ -708,15 +721,38 @@ function expiredTokenError(idempotencyKey: string | undefined): CallToolResult {
 }
 
 /** A price request that failed. Names the key of the create it was made for, if there is one. */
-function quoteError(error: unknown, idempotencyKey: string | undefined): CallToolResult {
+function quoteError(
+  error: unknown,
+  idempotencyKey: string | undefined,
+  earlierUnknown: boolean,
+): CallToolResult {
   const result = toolError(error);
   return idempotencyKey === undefined
     ? result
     : withRecovery(result, {
         idempotencyKey,
-        recovery:
-          "Only the free price request failed; this call created nothing. Once the cause is resolved, call this tool again with this idempotencyKey and unchanged arguments.",
+        ...(earlierUnknown ? { outcomeUnknown: true } : {}),
+        recovery: `Only the free price request failed; this call created nothing.${earlierUnknown ? " An earlier call with this idempotencyKey got no usable answer, so its task may already exist and be billed." : ""} Once the cause is resolved, call this tool again with this idempotencyKey and unchanged arguments.`,
       });
+}
+
+/** Nothing leads back to the earlier task any more, so whether to pay again is up to the user. */
+function lapsedKeyError({ key, since }: LapsedKey): CallToolResult {
+  const sentAt = new Date(since).toISOString();
+  const newKey = randomUUID();
+  return withRecovery(
+    toolError(
+      new Error(
+        `This same request was sent at ${sentAt} and never got a usable answer. Its task may exist and have been billed, and its idempotencyKey is too old to return it. Nothing was sent or charged by this call`,
+      ),
+    ),
+    {
+      outcomeUnknown: true,
+      expiredIdempotencyKey: key,
+      newIdempotencyKey: newKey,
+      recovery: `First look for the task with spicyapi_tasks_list, around ${sentAt}, or ask the user to look at https://spicyapi.ai/console/logs. Only if the user then wants a new paid task, call this tool again with unchanged arguments and idempotencyKey "${newKey}".`,
+    },
+  );
 }
 
 /** Says so when a create or retry was answered with a task that is not new, or not running. */
@@ -735,7 +771,7 @@ function taskReadError(error: unknown, taskId: string): CallToolResult {
   return withRecovery(toolError(error), {
     taskId,
     recovery:
-      error instanceof SpicyApiError && error.code === 404
+      isPlatformAnswer(error) && error.code === 404
         ? "The current API key has no task with this ID. Only the key that created a task can read it: check the taskId and SPICY_API_KEY before creating the task again."
         : "Only reading the task failed. The task itself goes on and is billed normally: call again with the same taskId once the cause is resolved, and never create it again.",
   });
@@ -745,7 +781,7 @@ function toolError(error: unknown): CallToolResult {
   if (error instanceof SpicyApiError) {
     const action = refusalAction(error);
     const details = {
-      error: error.message,
+      error: withoutSdkAdvice(error.message),
       type: error.name,
       status: error.status,
       ...(error.code === undefined ? {} : { code: error.code }),
@@ -758,7 +794,7 @@ function toolError(error: unknown): CallToolResult {
     };
     return { isError: true, content: [{ type: "text", text: JSON.stringify(details) }] };
   }
-  const message = error instanceof Error ? error.message : "unknown error";
+  const message = error instanceof Error ? withoutSdkAdvice(error.message) : "unknown error";
   return { isError: true, content: [{ type: "text", text: message }] };
 }
 
@@ -1050,7 +1086,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
       { name: SERVER_NAME, version: SERVER_VERSION },
       {
         instructions:
-          "Use the live model catalog as the only source of model IDs and input schemas; reuse a complete model record already obtained in this workflow. Task creation quotes internally and requires user confirmation; do not call the separate quote tool first unless comparing prices. In MCP clients that do not support form elicitation, spicyapi_task_create returns the free quote and a signed confirmation_token (unless SPICY_MCP_AUTO_APPROVE_MAX_USD covers the quoted estimatedCost) — never pass confirmation_token without explicit user approval for that quote. Retry also requires confirmation. When a create or retry fails or times out, its task may already exist: call the tool again with the idempotencyKey from the error and unchanged arguments, which returns that task instead of charging twice. Once you have a taskId, never create the task again, whatever goes wrong while waiting for it. Read ready output.assets[].url directly without a download-ticket call. Health and balance tools are optional diagnostics. Never invent cancellation APIs; they are not part of the public contract. Content destruction does exist: spicyapi_task_purge removes a terminal task's generated media, result payload, prompt and other input text while leaving the billing record intact, and it is irreversible, so call it only when the user asked for that specific task. When the user refers to a file on their own computer, call spicyapi_upload_file with the absolute path and put the returned spicy:// URI in the model input; ask the user for the full path rather than guessing a folder. To keep a file for later generations, save it with spicyapi_asset_save and use the returned spicy://a/<id> uri in any media field; saved assets stay until deleted, while spicy://f/ uploads expire after a day. When the user mentions a file they saved before, find it with spicyapi_assets_list.",
+          "Use the live model catalog as the only source of model IDs and input schemas; reuse a complete model record already obtained in this workflow. Task creation quotes internally and requires user confirmation; do not call the separate quote tool first unless comparing prices. In MCP clients that do not support form elicitation, spicyapi_task_create returns the free quote and a signed confirmation_token (unless SPICY_MCP_AUTO_APPROVE_MAX_USD covers the quoted estimatedCost) — never pass confirmation_token without explicit user approval for that quote. Retry also requires confirmation. When a create or retry fails or times out, its task may already exist: call the tool again with the idempotencyKey from the error and unchanged arguments, which returns that task instead of charging twice. If the client gave up waiting and you have no idempotencyKey, look for the task with spicyapi_tasks_list before you call again. Once you have a taskId, never create the task again, whatever goes wrong while waiting for it. Read ready output.assets[].url directly without a download-ticket call. Health and balance tools are optional diagnostics. Never invent cancellation APIs; they are not part of the public contract. Content destruction does exist: spicyapi_task_purge removes a terminal task's generated media, result payload, prompt and other input text while leaving the billing record intact, and it is irreversible, so call it only when the user asked for that specific task. When the user refers to a file on their own computer, call spicyapi_upload_file with the absolute path and put the returned spicy:// URI in the model input; ask the user for the full path rather than guessing a folder. To keep a file for later generations, save it with spicyapi_asset_save and use the returned spicy://a/<id> uri in any media field; saved assets stay until deleted, while spicy://f/ uploads expire after a day. When the user mentions a file they saved before, find it with spicyapi_assets_list.",
         cacheHints: {
           "tools/list": { ttlMs: 60_000, cacheScope: "private" },
           "resources/list": { ttlMs: 300_000, cacheScope: "public" },
@@ -1094,7 +1130,8 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
     /**
      * Sends a create or retry. However it ends, the caller gets the task ID or the key that leads
      * back to the task, and while it is not certain that the caller did, the key is remembered for
-     * the next call with the same `paidRequest`.
+     * the next call with the same `paidRequest`. A refusal settles only the call it answers: what an
+     * earlier call under the same key did stays open until the task or a conflict shows up.
      */
     async function submitPaidRequest(
       paidRequest: string,
@@ -1103,9 +1140,13 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
       resultSchema: z.ZodType,
       approval: z.infer<typeof approvalMetadataSchema> | undefined,
       signal: AbortSignal,
+      keyOrigin: KeyOrigin | undefined,
     ): Promise<CallToolResult> {
-      const repeated = unanswered.has(paidRequest, idempotencyKey);
-      unanswered.begin(idempotencyKey);
+      const since = Date.now();
+      const reused = keyOrigin === "unanswered";
+      const repeated = reused || unanswered.has(paidRequest, idempotencyKey);
+      const earlierUnknown = reused || unanswered.isOpen(paidRequest, idempotencyKey);
+      unanswered.hold(idempotencyKey);
       try {
         const output = (await execute()) as Record<string, unknown>;
         // Returned as it is, a record like this would fail the output schema and take the key along.
@@ -1113,8 +1154,12 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           throw new UnreadableTaskError(output.taskId);
         }
         // A caller that is gone never sees this answer, so the key has to stay within reach.
-        if (signal.aborted) unanswered.remember(paidRequest, idempotencyKey);
-        else unanswered.forget(paidRequest, idempotencyKey);
+        if (signal.aborted) unanswered.remember(paidRequest, idempotencyKey, { since, open: true });
+        else {
+          unanswered.forget(paidRequest, idempotencyKey);
+          // One more paid task under a key of the caller's choice: the lapsed ones are dealt with.
+          if (keyOrigin === "caller") unanswered.dismissLapsed(paidRequest);
+        }
         const notice = earlierTaskNotice(output, repeated);
         return jsonResult({
           ...output,
@@ -1123,20 +1168,26 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         });
       } catch (error) {
         const outcomeUnknown = submissionOutcomeUnknown(error);
-        if (outcomeUnknown === false || keyIsTaken(error)) {
+        const taken = keyIsTaken(error);
+        const settled = outcomeUnknown === false && !earlierUnknown && keyOrigin !== "caller";
+        if (taken || settled) {
           unanswered.forget(paidRequest, idempotencyKey);
         } else {
-          unanswered.remember(paidRequest, idempotencyKey);
+          unanswered.remember(paidRequest, idempotencyKey, {
+            since,
+            open: outcomeUnknown === true || earlierUnknown,
+          });
         }
         const taskId = createdTaskId(error);
+        const mayExist = outcomeUnknown === true || (earlierUnknown && !taken);
         return withRecovery(toolError(error), {
           ...(taskId === undefined ? {} : { taskId }),
           idempotencyKey,
-          ...(outcomeUnknown === true && taskId === undefined ? { outcomeUnknown } : {}),
-          recovery: submissionRecovery(error),
+          ...(mayExist && taskId === undefined ? { outcomeUnknown: true } : {}),
+          recovery: submissionRecovery(error, earlierUnknown),
         });
       } finally {
-        unanswered.end(idempotencyKey);
+        unanswered.release(idempotencyKey);
       }
     }
 
@@ -1156,6 +1207,11 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
       );
     }
 
+    /**
+     * Settles which idempotency key a billable call starts from, and keeps that key to itself until
+     * the call returns. While the user is being asked the key is not held: a client that lost the
+     * question asks again, and under another key that would be a second purchase.
+     */
     async function requireUserConfirmation(
       action: BillableState["action"],
       args: Record<string, unknown>,
@@ -1166,21 +1222,59 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         quote?: z.infer<typeof taskQuoteSchema>,
       ) => Promise<unknown>,
     ): Promise<CallToolResult | InputRequiredResult> {
+      const paidRequest = paidRequestFingerprint(action, args);
+      const confirm = (unansweredKey?: string) =>
+        confirmAndExecute(action, args, ctx, message, execute, paidRequest, unansweredKey);
+      const answersQuestion =
+        typeof args.confirmation_token === "string" ||
+        billableStateSchema.safeParse(ctx.mcpReq.requestState<BillableState>()).success;
+      if (paidRequest === undefined || answersQuestion) return confirm();
+
+      if (typeof args.idempotencyKey === "string") {
+        const lapsed = unanswered.lapsed(paidRequest, args.idempotencyKey);
+        return lapsed === undefined ? confirm() : lapsedKeyError(lapsed);
+      }
+      const claim = unanswered.claim(paidRequest);
+      if (claim === undefined) return confirm();
+      if ("lapsed" in claim) return lapsedKeyError(claim.lapsed);
+      try {
+        return await confirm(claim.key);
+      } finally {
+        unanswered.release(claim.key);
+      }
+    }
+
+    async function confirmAndExecute(
+      action: BillableState["action"],
+      args: Record<string, unknown>,
+      ctx: ServerContext,
+      message: string,
+      execute: (
+        idempotencyKey: string,
+        quote?: z.infer<typeof taskQuoteSchema>,
+      ) => Promise<unknown>,
+      paidRequest: string | undefined,
+      unansweredKey: string | undefined,
+    ): Promise<CallToolResult | InputRequiredResult> {
       const suppliedConfirmationToken =
         typeof args.confirmation_token === "string" ? args.confirmation_token : undefined;
       const canElicit = supportsFormElicitation(resolvedClientCapabilities(server, ctx));
       const suppliedKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined;
-      const paidRequest = paidRequestFingerprint(action, args);
-      const unansweredKey =
-        suppliedKey === undefined &&
-        suppliedConfirmationToken === undefined &&
-        paidRequest !== undefined
-          ? unanswered.next(paidRequest)
-          : undefined;
+      const earlierKey = suppliedKey ?? unansweredKey;
+      const earlierUnknown =
+        paidRequest !== undefined &&
+        earlierKey !== undefined &&
+        unanswered.isOpen(paidRequest, earlierKey);
+      const keyOrigin: KeyOrigin | undefined = earlierUnknown
+        ? "unanswered"
+        : suppliedKey === undefined
+          ? undefined
+          : "caller";
       const submit = (
         idempotencyKey: string,
         quote?: z.infer<typeof taskQuoteSchema>,
         approval?: z.infer<typeof approvalMetadataSchema>,
+        origin: KeyOrigin | undefined = keyOrigin,
       ): Promise<CallToolResult> =>
         paidRequest === undefined
           ? executeWithRecovery(idempotencyKey, quote, execute, approval)
@@ -1193,9 +1287,10 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
                 : confirmedRetryTaskResultSchema,
               approval,
               ctx.mcpReq.signal,
+              origin,
             );
       const unansweredNotice =
-        unansweredKey === undefined
+        unansweredKey === undefined && !earlierUnknown
           ? {}
           : {
               notice:
@@ -1242,19 +1337,25 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           if (tokenState.expiresAt !== undefined && tokenState.expiresAt < nowSeconds()) {
             return expiredTokenError(tokenState.idempotencyKey);
           }
-          return submit(tokenState.idempotencyKey, tokenState.quote, {
-            method: "confirmation_token",
-            ...(tokenState.quote
-              ? {
-                  quotedEstimatedCost: tokenState.quote.estimatedCost,
-                  quotedMaxCharge: tokenState.quote.maxCharge,
-                  quoteId: tokenState.quote.quoteId,
-                }
-              : {}),
-          });
+          return submit(
+            tokenState.idempotencyKey,
+            tokenState.quote,
+            {
+              method: "confirmation_token",
+              ...(tokenState.quote
+                ? {
+                    quotedEstimatedCost: tokenState.quote.estimatedCost,
+                    quotedMaxCharge: tokenState.quote.maxCharge,
+                    quoteId: tokenState.quote.quoteId,
+                  }
+                : {}),
+            },
+            tokenState.keyOrigin,
+          );
         }
 
-        const idempotencyKey = suppliedKey ?? unansweredKey ?? randomUUID();
+        const idempotencyKey = earlierKey ?? randomUUID();
+        const origin = keyOrigin === undefined ? {} : { keyOrigin };
         const expiresAt = nowSeconds() + confirmationTtlSeconds;
 
         if (action === "create_task") {
@@ -1275,7 +1376,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           try {
             quote = await fetchQuote(args, ctx);
           } catch (error) {
-            return quoteError(error, suppliedKey ?? unansweredKey);
+            return quoteError(error, earlierKey, earlierUnknown);
           }
 
           if (autoApprove.status === "valid") {
@@ -1296,6 +1397,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
                 action: "create_task",
                 fingerprint: expectedTokenFingerprint,
                 idempotencyKey,
+                ...origin,
                 quote,
                 expiresAt,
               },
@@ -1322,6 +1424,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
               action: "create_task",
               fingerprint: expectedTokenFingerprint,
               idempotencyKey,
+              ...origin,
               quote,
               expiresAt,
             },
@@ -1348,6 +1451,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
             action: "retry_task",
             fingerprint: expectedTokenFingerprint,
             idempotencyKey,
+            ...origin,
             expiresAt,
           },
           ctx,
@@ -1386,26 +1490,33 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
         confirmationSchema,
       );
       if (state && confirmation?.confirm === true) {
-        return submit(state.idempotencyKey, state.quote);
+        return submit(state.idempotencyKey, state.quote, undefined, state.keyOrigin);
       }
       if (state && response.kind === "elicit") {
         return toolError(new Error(declinedMessage(action)));
       }
 
-      const idempotencyKey = state?.idempotencyKey ?? suppliedKey ?? unansweredKey ?? randomUUID();
+      const idempotencyKey = state?.idempotencyKey ?? earlierKey ?? randomUUID();
+      const origin = state ? state.keyOrigin : keyOrigin;
       let quote = state?.quote;
       if (action === "create_task" && !quote) {
         try {
           quote = await fetchQuote(args, ctx);
         } catch (error) {
-          return quoteError(error, suppliedKey ?? unansweredKey);
+          return quoteError(error, earlierKey, earlierUnknown);
         }
       }
       const quoteMessage = quote
         ? ` Estimated charge: USD ${quote.estimatedCost}; maximum charge: USD ${quote.maxCharge}. Quote expires: ${quote.expiresAt}.`
         : "";
       const requestState = await codec.mint(
-        { action, fingerprint: expectedFingerprint, idempotencyKey, ...(quote ? { quote } : {}) },
+        {
+          action,
+          fingerprint: expectedFingerprint,
+          idempotencyKey,
+          ...(origin === undefined ? {} : { keyOrigin: origin }),
+          ...(quote ? { quote } : {}),
+        },
         ctx,
       );
       /* "the price and balance are checked before acceptance" is not true of a purge - that path
@@ -1416,7 +1527,7 @@ export function createSpicyMcpFactory(options: SpicyMcpFactoryOptions = {}): Mcp
           ? " This is not reversible and there is no undo. Your billing records are kept: the charge, model, state, timestamps and request ID stay queryable afterwards."
           : action === "delete_asset"
             ? " This is not reversible and there is no undo: the stored file is removed and its spicy://a/ reference stops working in new requests."
-            : `${unansweredKey === undefined ? "" : " An earlier call with this request ended without an answer. If it already created a task, you get that task back and are not charged again."} Before accepting the request, SpicyAPI checks the model’s current input requirements, price and availability, your API key permissions, and available funds. Idempotency-Key: ${idempotencyKey}`;
+            : `${unansweredKey === undefined && !earlierUnknown ? "" : " An earlier call with this request ended without an answer. If it already created a task, you get that task back and are not charged again."} Before accepting the request, SpicyAPI checks the model’s current input requirements, price and availability, your API key permissions, and available funds. Idempotency-Key: ${idempotencyKey}`;
       return inputRequired({
         inputRequests: {
           [CONFIRMATION_KEY]: inputRequired.elicit({

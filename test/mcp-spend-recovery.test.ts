@@ -3,10 +3,10 @@ import { test, type TestContext } from "node:test";
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { SpicyClient, type SpicyClientOptions } from "@spicyapi/sdk";
+import { SpicyApiError, SpicyClient, type SpicyClientOptions } from "@spicyapi/sdk";
 
 import { startHttpServer } from "../src/mcp/http.js";
-import { UnansweredRequests } from "../src/mcp/paid-requests.js";
+import { UnansweredRequests, withoutSdkAdvice } from "../src/mcp/paid-requests.js";
 import { createSpicyMcpFactory, type SpicyMcpFactoryOptions } from "../src/mcp/server.js";
 
 /* Each test here is about one thing: after a call went wrong, does the next call the agent makes
@@ -131,6 +131,25 @@ class FakeApi {
 
   client(maxRetries = 0): SpicyClient {
     return new SpicyClient(this.clientOptions(maxRetries));
+  }
+}
+
+/**
+ * Reports failures the way SDK releases after 0.9.1 do: `outcomeUnknown` covers this call only, and
+ * the message ends with advice in terms of SDK methods.
+ */
+class NewerSdkClient extends SpicyClient {
+  override async createTask(...args: Parameters<SpicyClient["createTask"]>) {
+    try {
+      return await super.createTask(...args);
+    } catch (error) {
+      if (!(error instanceof Error) || "outcomeUnknown" in error) throw error;
+      const refused = error instanceof SpicyApiError && error.status < 500;
+      const advice =
+        " The task may already have been created. Send the same request again, unchanged, with idempotencyKey to get that task back without paying twice.";
+      if (!refused) error.message += `.${advice}`;
+      throw Object.assign(error, { outcomeUnknown: !refused });
+    }
   }
 }
 
@@ -602,22 +621,236 @@ void test("a failed price request keeps the key of the create it was made for", 
   assert.equal(api.creates, 1);
 });
 
-void test("unresolved keys rotate, skip what is being sent, and end after a day", () => {
+void test("a later refusal does not settle what an earlier call may have created", async (t) => {
+  const refusals: [number, number][] = [
+    [400, 40001],
+    [401, 401],
+    [402, 40201],
+    [403, 40310],
+    [429, 429],
+    [429, 42901],
+  ];
+  for (const newerSdk of [false, true]) {
+    for (const flow of [autoApprove, { onPrompt: () => undefined }]) {
+      for (const named of [false, true]) {
+        for (const [status, code] of refusals) {
+          const label = JSON.stringify({ newerSdk, flow, named, code });
+          const api = new FakeApi();
+          const client = newerSdk ? new NewerSdkClient(api.clientOptions()) : api.client();
+          const call = await connect(t, api, { ...flow, client });
+          api.faults.create.push({ after: lost }, { instead: () => refusal(status, code) });
+          await call("spicyapi_task_create", create);
+
+          const args = named ? { ...create, idempotencyKey: api.keys[0] } : create;
+          const refused = json(texts(await call("spicyapi_task_create", args))[1]);
+          assert.equal(refused.idempotencyKey, api.keys[0], label);
+          assert.equal(refused.outcomeUnknown, true, label);
+          assert.match(String(refused.recovery), /may already exist and be billed/, label);
+          assert.match(String(refused.recovery), /Never use a new idempotencyKey/, label);
+
+          const found = task(await call("spicyapi_task_create", create));
+          assert.equal(found.taskId, "job_1", label);
+          assert.match(String(found.notice), /charged once/, label);
+          assert.equal(api.creates, 1, label);
+        }
+      }
+    }
+  }
+});
+
+void test("the same holds when the refused call was confirmed with a token", async (t) => {
+  const api = new FakeApi();
+  const call = await connect(t, api, { client: new NewerSdkClient(api.clientOptions()) });
+  const confirmed = async () => {
+    const offered = json(texts(await call("spicyapi_task_create", create))[0]);
+    return call("spicyapi_task_create", {
+      ...create,
+      confirmation_token: offered.confirmation_token,
+    });
+  };
+  api.faults.create.push({ after: lost }, { instead: () => refusal(402, 40201) });
+  await confirmed();
+  assert.equal(json(texts(await confirmed())[1]).outcomeUnknown, true);
+  assert.equal(task(await confirmed()).taskId, "job_1");
+  assert.equal(api.creates, 1);
+});
+
+void test("a key named by the caller is kept after a refusal, for it may be from before a restart", async (t) => {
+  const api = new FakeApi();
+  const client = new NewerSdkClient(api.clientOptions());
+  const before = await connect(t, api, { ...autoApprove, client });
+  api.faults.create.push({ after: lost }, { instead: () => refusal(401, 401) });
+  await before("spicyapi_task_create", create);
+  const after = await connect(t, api, { ...autoApprove, client });
+  await after("spicyapi_task_create", { ...create, idempotencyKey: api.keys[0] });
+  assert.equal(task(await after("spicyapi_task_create", create)).taskId, "job_1");
+  assert.equal(api.creates, 1);
+});
+
+void test("two identical calls at once do not share the key of a lost answer", async (t) => {
+  const api = new FakeApi();
+  const call = await connect(t, api, autoApprove);
+  api.faults.create.push({ after: lost });
+  await call("spicyapi_task_create", create);
+  const both = await Promise.all([
+    call("spicyapi_task_create", create),
+    call("spicyapi_task_create", create),
+  ]);
+  const [found, fresh] = both
+    .map(task)
+    .sort((one, other) => String(one.taskId).localeCompare(String(other.taskId)));
+  assert.deepEqual([found?.taskId, fresh?.taskId], ["job_1", "job_2"]);
+  assert.match(String(found?.notice), /charged once/);
+  assert.equal(fresh?.notice, undefined);
+  assert.equal(api.creates, 2);
+});
+
+void test("two confirmations of one lost request both say that they lead to the same task", async (t) => {
+  const api = new FakeApi();
+  const call = await connect(t, api);
+  const offer = async () => json(texts(await call("spicyapi_task_create", create))[0]);
+  const confirm = ({ confirmation_token }: Record<string, unknown>) =>
+    call("spicyapi_task_create", { ...create, confirmation_token });
+  api.faults.create.push({ after: lost });
+  await confirm(await offer());
+  const offers = [await offer(), await offer()];
+  for (const offered of offers) assert.match(String(offered.notice), /without a second charge/);
+  for (const offered of offers) {
+    const found = task(await confirm(offered));
+    assert.equal(found.taskId, "job_1");
+    assert.match(String(found.notice), /charged once/);
+  }
+  assert.equal(api.creates, 1);
+});
+
+void test("a lost request too old for its key is not sent again until the user decides", async (t) => {
+  const hour = 60 * 60_000;
+  const start = Date.parse("2027-01-02T10:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const api = new FakeApi();
+  const call = await connect(t, api, autoApprove);
+  api.faults.create.push({ after: lost }, { after: lost });
+  await call("spicyapi_task_create", create);
+  // Repeating the request under its key does not make SpicyAPI keep the key for longer.
+  t.mock.timers.setTime(start + 22 * hour);
+  await call("spicyapi_task_create", create);
+  assert.deepEqual(api.keys, [api.keys[0], api.keys[0]]);
+
+  t.mock.timers.setTime(start + 23 * hour);
+  let newKey: unknown;
+  for (const args of [create, create, { ...create, idempotencyKey: api.keys[0] }]) {
+    const stopped = await call("spicyapi_task_create", args);
+    assert.equal(stopped.isError, true);
+    assert.match(texts(stopped)[0] ?? "", /2027-01-02T10:00:00.000Z.*Nothing was sent or charged/);
+    const details = json(texts(stopped)[1]);
+    assert.equal(details.outcomeUnknown, true);
+    assert.equal(details.expiredIdempotencyKey, api.keys[0]);
+    assert.match(String(details.recovery), /spicyapi_tasks_list.*Only if the user then wants/);
+    newKey = details.newIdempotencyKey;
+    assert.ok(String(details.recovery).includes(String(newKey)));
+  }
+  // A new key that never got as far as a task leaves the question open.
+  api.faults.quote.push({ instead: () => refusal(400, 40001) });
+  await call("spicyapi_task_create", { ...create, idempotencyKey: newKey });
+  assert.equal((await call("spicyapi_task_create", create)).isError, true);
+  assert.equal(api.requests.create, 2);
+
+  const decided = task(await call("spicyapi_task_create", { ...create, idempotencyKey: newKey }));
+  assert.equal(decided.taskId, "job_2");
+  assert.equal(decided.notice, undefined);
+  assert.equal(task(await call("spicyapi_task_create", create)).taskId, "job_3");
+});
+
+void test("a request that was only refused is free to start over the next day", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const api = new FakeApi();
+  const call = await connect(t, api, autoApprove);
+  api.faults.create.push({ instead: () => refusal(402, 40201) });
+  await call("spicyapi_task_create", create);
+  t.mock.timers.setTime(24 * 60 * 60_000);
+  assert.equal(task(await call("spicyapi_task_create", create)).taskId, "job_1");
+  assert.notEqual(api.keys[0], api.keys[1]);
+});
+
+void test("a key in use elsewhere leads back to the earlier API key before a new one is used", async (t) => {
+  const api = new FakeApi();
+  const call = await connect(t, api, autoApprove);
+  api.faults.create.push({ instead: () => refusal(409, 409) });
+  const taken = await call("spicyapi_task_create", { ...create, idempotencyKey: "from-before" });
+  const recovery = String(json(texts(taken)[1]).recovery);
+  assert.match(recovery, /switch back to the earlier API key and repeat the call unchanged/);
+  assert.match(recovery, /console\/logs/);
+  assert.match(recovery, /new idempotencyKey only once it is clear/);
+});
+
+void test("a JSON error from a gateway is not taken for a refusal by SpicyAPI", async (t) => {
+  for (const body of [
+    { code: 403, message: "Forbidden" },
+    { code: 403, msg: "Forbidden" },
+    { code: 403, msg: "", request_id: "req_1" },
+    { code: 409, message: "Conflict" },
+  ]) {
+    const label = JSON.stringify(body);
+    const api = new FakeApi();
+    const call = await connect(t, api, autoApprove);
+    // The request went through; only its answer was replaced on the way back.
+    api.faults.create.push({ after: () => Response.json(body, { status: body.code }) });
+    const failed = await call("spicyapi_task_create", create);
+    assert.equal(json(texts(failed)[1]).outcomeUnknown, true, label);
+    assert.match(String(json(texts(failed)[0]).action), /did not come from SpicyAPI itself/, label);
+    assert.doesNotMatch(texts(failed).join(), /lacks the permission|already used/, label);
+    assert.equal(task(await call("spicyapi_task_create", create)).taskId, "job_1", label);
+    assert.equal(api.creates, 1, label);
+  }
+});
+
+void test("advice in terms of SDK methods does not reach the model", async (t) => {
+  const api = new FakeApi();
+  const call = await connect(t, api, {
+    ...autoApprove,
+    client: new NewerSdkClient(api.clientOptions()),
+  });
+  api.faults.create.push({ after: lost });
+  const failed = await call("spicyapi_task_create", create);
+  assert.match(texts(failed)[0] ?? "", /network request failed/);
+  assert.doesNotMatch(texts(failed)[0] ?? "", /already have been created|idempotencyKey/);
+  assert.match(String(json(texts(failed)[1]).recovery), /Call this tool again/);
+
+  assert.equal(
+    withoutSdkAdvice(
+      'response was cut off. Task job_1 was created and is billed normally. Call waitForTask("job_1") to get its result; do not submit it again.',
+    ),
+    "response was cut off.",
+  );
+  assert.equal(withoutSdkAdvice("the model is unavailable"), "the model is unavailable");
+});
+
+void test("unresolved keys rotate, are held by one call at a time, and lapse after 23 hours", () => {
   let now = 0;
   const unanswered = new UnansweredRequests(() => now);
-  unanswered.remember("request", "a");
-  unanswered.remember("request", "b");
-  assert.deepEqual(
-    [unanswered.next("request"), unanswered.next("request"), unanswered.next("request")],
-    ["a", "b", "a"],
-  );
-  unanswered.begin("b");
-  assert.equal(unanswered.next("request"), "a");
-  assert.equal(unanswered.next("request"), "a");
-  unanswered.end("b");
-  unanswered.forget("request", "a");
-  assert.equal(unanswered.next("request"), "b");
-  assert.equal(unanswered.next("another request"), undefined);
-  now = 24 * 60 * 60_000;
-  assert.equal(unanswered.next("request"), undefined);
+  const next = (): string | undefined => {
+    const claim = unanswered.claim("request");
+    if (claim === undefined || "lapsed" in claim) return undefined;
+    unanswered.release(claim.key);
+    return claim.key;
+  };
+  unanswered.remember("request", "a", { since: 0, open: true });
+  unanswered.remember("request", "b", { since: 0, open: false });
+  assert.deepEqual([next(), next(), next()], ["a", "b", "a"]);
+  assert.deepEqual(unanswered.claim("request"), { key: "b" });
+  unanswered.hold("b");
+  unanswered.release("b");
+  assert.deepEqual([next(), next()], ["a", "a"], "b still has one holder");
+  unanswered.release("b");
+  assert.equal(next(), "b");
+  assert.equal(unanswered.claim("another request"), undefined);
+
+  now = 22 * 60 * 60_000;
+  unanswered.remember("request", "a", { since: now, open: false });
+  assert.equal(unanswered.isOpen("request", "a"), true, "a refusal settles nothing");
+  now = 23 * 60 * 60_000;
+  assert.deepEqual(unanswered.claim("request"), { lapsed: { key: "a", since: 0 } });
+  assert.equal(unanswered.has("request", "b"), false, "nothing is known to be open under b");
+  unanswered.dismissLapsed("request");
+  assert.equal(unanswered.claim("request"), undefined);
 });

@@ -377,18 +377,29 @@ bypass that confirmation.**
 ### After an error or a timeout
 
 A create or retry whose answer got lost may have created a task, and that task is billed like any
-other. SpicyAPI remembers an idempotency key for 24 hours, so the same request sent again under the
-same key returns that task and costs nothing more. The server keeps the key in play for you:
+other. SpicyAPI remembers an idempotency key for 24 hours from its first use, so the same request
+sent again under the same key returns that task and costs nothing more. The server keeps the key in
+play for you:
 
 - **Every failed create or retry names its key.** The error carries a second text item with
   `idempotencyKey`, `recovery` (what to do next), `outcomeUnknown: true` when the task may exist,
   and `taskId` when it is known to exist.
-- **A call that the client abandoned is picked up again.** MCP clients stop waiting after a while
-  and drop the answer. When the same create or retry is called again without an `idempotencyKey`,
-  the server sends it under the unresolved one, and a `notice` in the result says that this is the
-  earlier task. Two identical calls made at once, or one after the other when the first one
+- **An unresolved call is picked up again.** When the same create or retry is called again without
+  an `idempotencyKey`, the server sends it under the unresolved one, and a `notice` in the result
+  says that this is the earlier task. A refusal in between, such as a rate limit or a low balance,
+  does not change that. Two identical calls made at once, or one after the other when the first one
   succeeded, are still two tasks. This memory ends when the server process does; the key in the
   error does not.
+- **A client that stops waiting has to say so.** MCP clients give up after a while and drop the
+  answer. If the client then sends a cancellation or closes the connection, the server knows that
+  nobody got the answer and picks the call up as described above. If it does neither, the server
+  takes the answer for delivered, and the same call again is a new paid task. After a tool call that
+  timed out without an error from this server, look for the task with `spicyapi_tasks_list` first.
+- **After 23 hours the server stops instead of paying again.** The old key may no longer lead to the
+  task by then. The same call returns an error that says when the request was sent and offers a
+  `newIdempotencyKey`. Look for the task with `spicyapi_tasks_list` or in the
+  [console](https://spicyapi.ai/console/logs), and pass the new key only if you want one more paid
+  task.
 - **An expired `confirmation_token` still names its key.** Repeat the call without the token and
   with that `idempotencyKey` to get a new confirmation for the same request.
 - **Errors while reading a task never mean "create it again".** `spicyapi_task_get` and
@@ -613,7 +624,7 @@ Loopback means only programs on the same computer can connect — not other devi
 | `did not declare the required capability`                                | The client lacks form elicitation support for a destructive tool (`spicyapi_task_purge` or `spicyapi_asset_delete`); nothing was destroyed. Use an elicitation-capable client or the CLI                                                              |
 | `confirmed request state does not match the current tool arguments`      | The request changed after the question was asked; start the creation again                                                                                                                                                                            |
 | `409` with `retryAfterSeconds`                                           | An earlier call with the same `idempotencyKey` is still being processed: wait, then repeat the call unchanged with the same key                                                                                                                       |
-| `409` without it                                                         | The `idempotencyKey` was used for a different request or with another API key; look for that task before you use a new one                                                                                                                            |
+| `409` without it                                                         | The `idempotencyKey` was used for a different request or with another API key. Switch back to the earlier API key and repeat the call, or look in the console, before you use a new one                                                               |
 | `429` / `42901`                                                          | Too many requests, or too many tasks at once: wait, then repeat the call with the same `idempotencyKey`                                                                                                                                               |
 | `40901`                                                                  | Quote expired or price changed; quote and confirm again                                                                                                                                                                                               |
 | `path must be absolute` / `no such file` / `may only read files under …` | Give the full path; check it exists; move the file under an allowed root                                                                                                                                                                              |

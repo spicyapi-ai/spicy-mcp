@@ -1,9 +1,25 @@
 import { SpicyApiError } from "@spicyapi/sdk";
 
-/** SpicyAPI keeps an idempotency key for a day; remembering one for longer would be pointless. */
-const REMEMBER_MS = 24 * 60 * 60_000;
+/**
+ * SpicyAPI keeps an idempotency key for 24 hours from its first use, and a repeat does not extend
+ * that. After that the same key creates, and bills, a second task, so stop relying on it earlier.
+ */
+const KEY_LIFETIME_MS = 23 * 60 * 60_000;
 const MAX_REQUESTS = 1_000;
 const MAX_KEYS_PER_REQUEST = 16;
+
+interface RememberedKey {
+  /** When the key was first sent. */
+  since: number;
+  /** An attempt under this key may have created a task. A later refusal does not change that. */
+  open: boolean;
+}
+
+/** An unresolved key that SpicyAPI may have dropped by now. */
+export interface LapsedKey {
+  key: string;
+  since: number;
+}
 
 /**
  * Idempotency keys of paid requests whose outcome never reached the caller.
@@ -17,51 +33,79 @@ const MAX_KEYS_PER_REQUEST = 16;
  * back to the task.
  */
 export class UnansweredRequests {
-  readonly #keys = new Map<string, Map<string, number>>();
-  readonly #inFlight = new Set<string>();
+  readonly #keys = new Map<string, Map<string, RememberedKey>>();
+  /** Keys in use by a call that is still running, with the number of holders. */
+  readonly #held = new Map<string, number>();
   readonly #now: () => number;
 
-  constructor(now: () => number = Date.now) {
+  constructor(now: () => number = () => Date.now()) {
     this.#now = now;
   }
 
   /**
-   * The key to send this request under, if an earlier attempt is unresolved. A key that is being
-   * sent right now is skipped, so two identical calls made at once stay two tasks. With several
-   * candidates each call gets the next one, so every lost task can be collected.
+   * The key to send this request under, if an earlier attempt is unresolved, held until `release`.
+   * A held key is skipped, so two identical calls made at once stay two tasks. With several
+   * candidates each call gets the next one, so every lost task can be collected. When all that is
+   * left is an unresolved key that is too old to lead back to its task, that one is reported: going
+   * on under a new key could pay twice, which is for the user to decide.
    */
-  next(request: string): string | undefined {
+  claim(request: string): { key: string } | { lapsed: LapsedKey } | undefined {
     const keys = this.#keys.get(request);
-    if (keys === undefined) return undefined;
-    for (const [key, expiresAt] of keys) {
-      if (expiresAt <= this.#now()) {
-        keys.delete(key);
-      } else if (!this.#inFlight.has(key)) {
-        keys.delete(key);
-        keys.set(key, expiresAt);
-        return key;
+    let lapsed: LapsedKey | undefined;
+    for (const [key, remembered] of keys ?? []) {
+      if (this.#isLapsed(remembered)) {
+        if (remembered.open) lapsed ??= { key, since: remembered.since };
+        else this.forget(request, key);
+      } else if (!this.#held.has(key)) {
+        keys?.delete(key);
+        keys?.set(key, remembered);
+        this.hold(key);
+        return { key };
       }
     }
-    if (keys.size === 0) this.#keys.delete(request);
-    return undefined;
+    return lapsed === undefined ? undefined : { lapsed };
+  }
+
+  /** The same for a key the caller named. */
+  lapsed(request: string, key: string): LapsedKey | undefined {
+    const remembered = this.#keys.get(request)?.get(key);
+    return remembered?.open && this.#isLapsed(remembered)
+      ? { key, since: remembered.since }
+      : undefined;
+  }
+
+  /** The caller decided to go on without the tasks that lapsed keys may have created. */
+  dismissLapsed(request: string): void {
+    for (const [key, remembered] of this.#keys.get(request) ?? []) {
+      if (this.#isLapsed(remembered)) this.forget(request, key);
+    }
   }
 
   has(request: string, key: string): boolean {
     return this.#keys.get(request)?.has(key) ?? false;
   }
 
-  begin(key: string): void {
-    this.#inFlight.add(key);
+  /** Whether an earlier attempt under this key may have created a task. */
+  isOpen(request: string, key: string): boolean {
+    return this.#keys.get(request)?.get(key)?.open ?? false;
   }
 
-  end(key: string): void {
-    this.#inFlight.delete(key);
+  hold(key: string): void {
+    this.#held.set(key, (this.#held.get(key) ?? 0) + 1);
   }
 
-  remember(request: string, key: string): void {
-    const keys = this.#keys.get(request) ?? new Map<string, number>();
+  release(key: string): void {
+    const holders = (this.#held.get(key) ?? 0) - 1;
+    if (holders > 0) this.#held.set(key, holders);
+    else this.#held.delete(key);
+  }
+
+  /** `since` is when this attempt began; an earlier first use under the same key stays. */
+  remember(request: string, key: string, { since, open }: RememberedKey): void {
+    const keys = this.#keys.get(request) ?? new Map<string, RememberedKey>();
+    const known = keys.get(key);
     keys.delete(key);
-    keys.set(key, this.#now() + REMEMBER_MS);
+    keys.set(key, { since: known?.since ?? since, open: open || (known?.open ?? false) });
     for (const oldest of keys.keys()) {
       if (keys.size <= MAX_KEYS_PER_REQUEST) break;
       keys.delete(oldest);
@@ -78,6 +122,10 @@ export class UnansweredRequests {
     const keys = this.#keys.get(request);
     keys?.delete(key);
     if (keys?.size === 0) this.#keys.delete(request);
+  }
+
+  #isLapsed({ since }: RememberedKey): boolean {
+    return this.#now() - since >= KEY_LIFETIME_MS;
   }
 }
 
@@ -106,6 +154,20 @@ export function createdTaskId(error: unknown): string | undefined {
 }
 
 /**
+ * Whether SpicyAPI itself wrote this error. Its envelope always has a code, a message and a request
+ * ID. A gateway in between may answer {"code": 403, "message": "Forbidden"} after the request has
+ * gone through; the SDK then has no request ID, or puts its own message in place of the missing one.
+ */
+export function isPlatformAnswer(error: unknown): error is SpicyApiError & { code: number } {
+  return (
+    error instanceof SpicyApiError &&
+    error.code !== undefined &&
+    Boolean(error.requestId) &&
+    !/^request failed with HTTP \d+/.test(error.message)
+  );
+}
+
+/**
  * A 409 with Retry-After: an earlier call under the same key is still being processed, and its task
  * may exist in a moment. Without Retry-After the key belongs to a different request.
  */
@@ -117,18 +179,14 @@ function isStillProcessing(error: unknown): error is SpicyApiError {
 
 /** Whether the key is taken by a different request, so that sending it again cannot succeed. */
 export function keyIsTaken(error: unknown): boolean {
-  return error instanceof SpicyApiError && error.code === 409 && !isStillProcessing(error);
+  return isPlatformAnswer(error) && error.code === 409 && !isStillProcessing(error);
 }
 
-/**
- * Whether the last answer was SpicyAPI itself declining to create a task. An answer without a
- * business code was written by something in between, and says nothing about what happened upstream.
- */
+/** Whether the last answer was SpicyAPI itself declining to create a task. */
 function isRefusal(error: unknown): boolean {
   if (error instanceof TypeError) return true; // Rejected by the SDK before anything was sent.
   return (
-    error instanceof SpicyApiError &&
-    error.code !== undefined &&
+    isPlatformAnswer(error) &&
     ((error.status >= 400 && error.status < 500 && error.status !== 408) || error.code === 50301)
   );
 }
@@ -145,8 +203,11 @@ export function submissionOutcomeUnknown(error: unknown): boolean | undefined {
   return isRefusal(error) ? undefined : true;
 }
 
-/** What to do about a failed create or retry, in terms of tool calls. */
-export function submissionRecovery(error: unknown): string {
+/**
+ * What to do about a failed create or retry, in terms of tool calls. `earlierUnknown`: a call before
+ * this one, under the same key, may have created the task.
+ */
+export function submissionRecovery(error: unknown, earlierUnknown = false): string {
   const taskId = createdTaskId(error);
   if (taskId !== undefined) {
     return `Task ${taskId} was created and is billed normally. Follow it with spicyapi_task_wait or spicyapi_task_get; never create it again.`;
@@ -156,13 +217,19 @@ export function submissionRecovery(error: unknown): string {
     return `An earlier call with this idempotencyKey is still being processed, and its task may exist in a moment. Wait ${String(Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)))} seconds, then call this tool again with this idempotencyKey and unchanged arguments: SpicyAPI then returns that task. Never use a new idempotencyKey for it, which would create and bill a second one.`;
   }
   if (keyIsTaken(error)) {
-    return "Nothing new was created by this call. If this idempotencyKey was used before, for different arguments or with another API key, a task of that earlier request may exist and be billed: look for it with spicyapi_tasks_list before using a new idempotencyKey.";
+    return "This call created nothing: the idempotencyKey was already used, for different arguments or with another API key, and that earlier request may have created a billed task. If SPICY_API_KEY was changed since then, spicyapi_tasks_list does not show that task, because it lists only the tasks of the current key: switch back to the earlier API key and repeat the call unchanged, or ask the user to look at https://spicyapi.ai/console/logs, which covers every key. If the arguments were different, look for the earlier task with spicyapi_tasks_list. Use a new idempotencyKey only once it is clear that no such task exists, or that the user wants one more.";
   }
   if (submissionOutcomeUnknown(error) === true) {
     return "No usable answer came back, so the task may already exist and be billed. Call this tool again with this idempotencyKey and unchanged arguments: SpicyAPI then returns that task instead of creating a second one. Never use a new idempotencyKey for it. spicyapi_tasks_list also shows whether the task exists.";
   }
+  const earlier = earlierUnknown
+    ? "This call was refused, but an earlier one with this idempotencyKey got no usable answer, so its task may already exist and be billed. "
+    : "";
   if (code === 40901) {
-    return "The price moved or the quote expired. Call this tool again with this idempotencyKey and without confirmation_token to get a new quote and a new approval from the user.";
+    return `${earlier}The price moved or the quote expired. Call this tool again with this idempotencyKey and without confirmation_token to get a new quote and a new approval from the user.`;
+  }
+  if (earlierUnknown) {
+    return `${earlier}Once the cause of the refusal is resolved, call this tool again with this idempotencyKey and unchanged arguments: if the task exists, SpicyAPI returns it instead of creating a second one. Never use a new idempotencyKey for it. spicyapi_tasks_list also shows whether the task exists.`;
   }
   return "Once the cause is resolved, call this tool again with this idempotencyKey, also when the arguments had to change. Keeping the key can never charge twice; a new one can.";
 }
@@ -172,6 +239,10 @@ export function submissionRecovery(error: unknown): string {
  * messages follow the account's language.
  */
 export function refusalAction(error: SpicyApiError): string | undefined {
+  // Five-digit codes are SpicyAPI's own; 401, 403 or 429 can be anybody's.
+  if (error.code !== undefined && error.code < 10_000 && !isPlatformAnswer(error)) {
+    return "This answer did not come from SpicyAPI itself but from something in between, such as a proxy, firewall or CDN. It says nothing about the API key or the balance.";
+  }
   switch (error.code) {
     case 402:
     case 40201:
@@ -200,4 +271,12 @@ export function refusalAction(error: SpicyApiError): string | undefined {
     default:
       return undefined;
   }
+}
+
+/** What newer SDK releases add to a message: advice in terms of SDK methods, which are not tools. */
+const SDK_ADVICE =
+  /\s*(?:The task may already have been created\.|Task \S+ was created and is billed normally\.).*$/s;
+
+export function withoutSdkAdvice(message: string): string {
+  return message.replace(SDK_ADVICE, "");
 }

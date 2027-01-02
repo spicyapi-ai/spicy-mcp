@@ -6,15 +6,22 @@
 
 - Repeating `spicyapi_task_create` or `spicyapi_task_retry` after a lost answer no longer pays
   twice:
-  - Calling again with the same request and no `idempotencyKey`, after the client timed out or the
-    answer got lost, reuses the unresolved key. The result then carries a `notice`. Separate
-    intended runs of one request are still separate tasks.
+  - Calling again with the same request and no `idempotencyKey`, after the answer got lost or the
+    client cancelled the call or disconnected, reuses the unresolved key, also when a call in
+    between was refused. The result then carries a `notice`. Separate intended runs of one request
+    are still separate tasks, also when they are started at once. A client that stops waiting
+    without cancelling or disconnecting is not noticed: look for the task with
+    `spicyapi_tasks_list` before calling again.
+  - Once an unresolved key is 23 hours old, the same call stops with an error instead of creating a
+    second task, and offers a `newIdempotencyKey` for one more paid task.
   - An expired `confirmation_token` names its `idempotencyKey` and asks for it in the next call;
     following the old message created a second task. A token that cannot be read, as after a restart
     without a fixed secret, asks for the key that was returned together with it.
   - Errors add `outcomeUnknown` and `taskId` where they apply, and the recovery hint distinguishes a
     task that may exist from a request that was refused. A `409` with `Retry-After` means that the
-    earlier call is still being processed: the hint is to wait and repeat it under the same key.
+    earlier call is still being processed: the hint is to wait and repeat it under the same key. A
+    `409` without it leads back to the API key used before. Only an error in SpicyAPI's own format
+    counts as a refusal; one written by a proxy on the way is treated as an unknown outcome.
 - `spicyapi_task_get` and `spicyapi_task_wait` return the `taskId` with every error and say that the
   task goes on.
 - API errors for a low balance (`40201`), a spending limit (`40202`), key, IP, region, age and email
